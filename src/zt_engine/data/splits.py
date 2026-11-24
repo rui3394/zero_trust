@@ -1,0 +1,364 @@
+"""Strict temporal/cold-start splits and train-only `dedicated_owner_pc` & baseline fitting."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any
+
+import numpy as np
+import pandas as pd
+
+from zt_engine.schema import GRAPH_CONTEXT_FIELDS, RoleTier
+
+LOGON_ACTIONS = frozenset({"Logon"})
+LOGOFF_ACTIONS = frozenset({"Logoff"})
+OFF_HOURS_START = 18
+OFF_HOURS_END = 8
+CROSS_HOST_WINDOW = pd.Timedelta(hours=24)
+
+# Columns produced here in addition to the 6 graph-context fields.
+EXTRA_CONTEXT_FIELDS: tuple[str, ...] = (
+    "is_weekend",
+    "log_time_gap",
+    "session_user_mismatch",
+    "ldap_absent_streak",
+    "host_class",  # 0=unknown, 1=own, 2=supervisor, 3=other-known-owner
+)
+
+
+@dataclass
+class DatasetSplits:
+    """Container for strictly separated temporal and cold-start evaluation partitions.
+
+    `train`/`val` contain only users seen during training; `test` contains every user, and
+    `unseen_users_test` is its cold-start slice (users whose 2010 events never took part in fitting).
+    """
+
+    train: pd.DataFrame
+    val: pd.DataFrame
+    test: pd.DataFrame
+    unseen_users_test: pd.DataFrame
+    unseen_users: frozenset[str] = field(default_factory=frozenset)
+
+
+def _normal_event_mask(df: pd.DataFrame) -> np.ndarray:
+    """Events usable for baseline fitting: drop answer-keyed malicious events when labels exist."""
+    mask = np.ones(len(df), dtype=bool)
+    if "eval_is_malicious_event" in df:
+        mask &= ~df["eval_is_malicious_event"].to_numpy(dtype=bool)
+    return mask
+
+
+def select_unseen_users(roles: pd.Series, *, ratio: float, seed: int) -> frozenset[str]:
+    """Stratified (by runtime role tier only, never by labels) random holdout of users."""
+    rng = np.random.RandomState(seed)
+    total = int(round(len(roles) * ratio))
+    counts = roles.value_counts()
+    raw = counts * (total / max(len(roles), 1))
+    quota = np.floor(raw).astype(int)
+    order = (raw - quota).sort_values(ascending=False).index
+    quota.loc[order[: total - int(quota.sum())]] += 1
+    unseen: list[str] = []
+    for tier, count in quota.items():
+        users = sorted(roles.index[roles == tier])
+        rng.shuffle(users)
+        unseen.extend(users[: int(count)])
+    return frozenset(unseen)
+
+
+def make_strict_temporal_split(
+    df: pd.DataFrame,
+    split_cfg: dict[str, Any],
+    *,
+    seed: int = 42,
+) -> DatasetSplits:
+    """Split events chronologically (2010 train/val vs 2011 test) plus 10% Unseen Users holdout.
+
+    No shuffling: a partition is every event whose timestamp falls inside its (inclusive) date range.
+    """
+    roles = df.groupby("subject_id", observed=True)["subject_role_tier"].first()
+    unseen = select_unseen_users(roles, ratio=float(split_cfg.get("unseen_user_ratio", 0.10)), seed=seed)
+    is_unseen = df["subject_id"].isin(unseen).to_numpy()
+    ts = df["timestamp"]
+
+    def period(key: str) -> np.ndarray:
+        start, end = (pd.Timestamp(v) for v in split_cfg[key])
+        return ((ts >= start) & (ts < end + pd.Timedelta(days=1))).to_numpy()
+
+    train = df[period("train") & ~is_unseen]
+    val = df[period("val") & ~is_unseen]
+    test = df[period("test")]
+    # Tag partitions so train-only fitters can refuse anything that is not the train split.
+    for name, part in (("train", train), ("val", val), ("test", test)):
+        part.attrs["split"] = name
+    splits = DatasetSplits(
+        train=train,
+        val=val,
+        test=test,
+        unseen_users_test=test[is_unseen[period("test")]],
+        unseen_users=unseen,
+    )
+    assert_strict_ordering(splits)
+    return splits
+
+
+def assert_strict_ordering(splits: DatasetSplits) -> None:
+    """Fail unless max(train) < min(val) <= max(val) < min(test)."""
+    tr, va, te = (s.train["timestamp"] for s in (splits.train, splits.val, splits.test))
+    assert len(tr) and len(va) and len(te), "every partition must be non-empty"
+    assert tr.max() < va.min(), "train/val overlap"
+    assert va.min() <= va.max() < te.min(), "val/test overlap"
+
+
+def fit_dedicated_owner_pc(train_df: pd.DataFrame, *, threshold: float = 0.60) -> dict[str, str]:
+    """Fit `pc -> owner_user_id` on TRAIN logons only after excluding `ITAdmin` subjects.
+
+    `train_df` must already be the train partition: nothing outside it is read. A PC belongs to a
+    (non-admin) user when that user's share of the PC's non-admin `Logon` events reaches `threshold`.
+    """
+    if "split" in train_df.attrs and train_df.attrs["split"] != "train":
+        raise ValueError("dedicated_owner_pc may only be fitted on the train partition")
+    logons = train_df[train_df["action_canonical"].isin(LOGON_ACTIONS)]
+    logons = logons[logons["subject_role_tier"] != RoleTier.IT_ADMIN.value]
+    logons = logons[_normal_event_mask(logons)]
+    counts = logons.groupby(["host_id", "subject_id"], observed=True).size().rename("n").reset_index()
+    counts["share"] = counts["n"] / counts.groupby("host_id", observed=True)["n"].transform("sum")
+    top = counts.sort_values(["share", "n"], ascending=False).drop_duplicates("host_id")
+    top = top[top["share"] >= threshold]
+    return dict(zip(top["host_id"].astype(str), top["subject_id"].astype(str)))
+
+
+def fit_host_domain_map(train_df: pd.DataFrame, owner_pc_map: dict[str, str]) -> dict[str, str]:
+    """Host -> dominant business domain of non-admin train activity (train partition only)."""
+    rows = train_df[
+        train_df["host_id"].astype(str).isin(owner_pc_map)
+        & (train_df["subject_role_tier"] != RoleTier.IT_ADMIN.value)
+    ]
+    rows = rows[_normal_event_mask(rows)]
+    counts = rows.groupby(["host_id", "subject_domain"], observed=True).size().rename("n").reset_index()
+    top = counts.sort_values("n", ascending=False).drop_duplicates("host_id")
+    return dict(zip(top["host_id"].astype(str), top["subject_domain"].astype(str)))
+
+
+def fit_subject_tree_depth(train_df: pd.DataFrame) -> dict[str, int]:
+    """Distance to the org root along supervisor edges observed in the train partition."""
+    supervisor = (
+        train_df.loc[train_df["subject_supervisor_id"].astype(str) != "", ["subject_id", "subject_supervisor_id"]]
+        .drop_duplicates()
+        .astype(str)
+    )
+    parent = dict(zip(supervisor["subject_id"], supervisor["subject_supervisor_id"]))
+    users = set(train_df["subject_id"].astype(str))
+    depth: dict[str, int] = {}
+
+    def resolve(user: str, chain: list[str]) -> int:
+        if user in depth:
+            return depth[user]
+        sup = parent.get(user)
+        if sup is None or sup == user or sup not in users or sup in chain:
+            depth[user] = 0
+        else:
+            depth[user] = 1 + resolve(sup, chain + [user])
+        return depth[user]
+
+    for user in sorted(users):
+        resolve(user, [user])
+    return depth
+
+
+def fit_train_only_artifacts(train_df: pd.DataFrame, *, owner_threshold: float = 0.60) -> dict[str, Any]:
+    """Fit every train-only lookup used for context injection (`dedicated_owner_pc` and friends)."""
+    train_df = train_df.copy()
+    train_df.attrs["split"] = "train"
+    owner_pc_map = fit_dedicated_owner_pc(train_df, threshold=owner_threshold)
+    return {
+        "owner_pc_map": owner_pc_map,
+        "host_domain_map": fit_host_domain_map(train_df, owner_pc_map),
+        "tree_depth": fit_subject_tree_depth(train_df),
+        "fit_rows": int(len(train_df)),
+        "fit_split": "train",
+    }
+
+
+def _causal_session_mismatch(df: pd.DataFrame) -> np.ndarray:
+    """Per host: who last logged on. Non-logon events by somebody else are `mismatch`."""
+    out = np.zeros(len(df), dtype=bool)
+    action = df["action_canonical"].astype(str).to_numpy()
+    user = df["subject_id"].astype(str).to_numpy()
+    host = df["host_id"].astype(str).to_numpy()
+    order = np.argsort(host, kind="stable")
+    _, starts = np.unique(host[order], return_index=True)
+    starts = list(starts) + [len(order)]
+    for a, b in zip(starts, starts[1:]):
+        idx = order[a:b]
+        current: str | None = None
+        for i in idx:
+            act = action[i]
+            if act == "Logon":
+                current = user[i]
+            elif act == "Logoff":
+                if current == user[i]:
+                    current = None
+            elif current is not None and current != user[i]:
+                out[i] = True
+    return out
+
+
+def _causal_recent_cross_host_count(df: pd.DataFrame, cross_logon: np.ndarray) -> np.ndarray:
+    """Number of the subject's cross-host logons inside the trailing 24h window (strictly past)."""
+    out = np.zeros(len(df), dtype=np.int32)
+    ts = df["timestamp"].to_numpy(dtype="datetime64[ns]").astype("int64")
+    user = df["subject_id"].astype(str).to_numpy()
+    order = np.lexsort((ts, user))
+    _, starts = np.unique(user[order], return_index=True)
+    starts = list(starts) + [len(order)]
+    window = CROSS_HOST_WINDOW.value
+    for a, b in zip(starts, starts[1:]):
+        idx = order[a:b]
+        cross_ts = ts[idx][cross_logon[idx]]
+        if len(cross_ts) == 0:
+            continue
+        lo = np.searchsorted(cross_ts, ts[idx] - window, side="right")
+        hi = np.searchsorted(cross_ts, ts[idx], side="left")
+        out[idx] = hi - lo
+    return out
+
+
+def _time_context(df: pd.DataFrame) -> pd.DataFrame:
+    ts = df["timestamp"]
+    hour = ts.dt.hour.to_numpy()
+    weekday = ts.dt.dayofweek.to_numpy()
+    gap = ts.sub(df.groupby("subject_id", observed=True)["timestamp"].shift(1)).dt.total_seconds().to_numpy()
+    return pd.DataFrame(
+        {
+            "hour_of_day": hour.astype("int8"),
+            "is_off_hours": (hour < OFF_HOURS_END) | (hour >= OFF_HOURS_START) | (weekday >= 5),
+            "is_weekend": weekday >= 5,
+            "log_time_gap": np.nan_to_num(np.log1p(gap) / 6.0, nan=0.0).astype("float32"),
+        },
+        index=df.index,
+    )
+
+
+def _causal_ldap_absent_streak(df: pd.DataFrame) -> np.ndarray:
+    """Consecutive months (ending at this event's month) the subject was absent from the LDAP roster.
+
+    Streaming over the subject's own past only: an event that is active resets the streak, an
+    inactive event in a new month extends it. A single roster-less month is common right after a
+    normal departure and must not be treated as a compromised account.
+    """
+    streak = np.ones(len(df), dtype=np.int8)
+    active = df["subject_ldap_active"].to_numpy(dtype=bool)
+    month = (df["timestamp"].dt.year * 12 + df["timestamp"].dt.month).to_numpy()
+    user = df["subject_id"].astype(str).to_numpy()
+    order = np.lexsort((df["timestamp"].to_numpy(), user))
+    _, starts = np.unique(user[order], return_index=True)
+    starts = list(starts) + [len(order)]
+    for a, b in zip(starts, starts[1:]):
+        idx = order[a:b]
+        prev_month, prev_streak, prev_active = -1, 0, True
+        for i in idx:
+            if active[i]:
+                streak[i] = 0
+            elif month[i] != prev_month and not prev_active:
+                streak[i] = prev_streak + 1
+            prev_month, prev_streak, prev_active = month[i], streak[i], active[i]
+    return streak
+
+
+def _finalize_context(df: pd.DataFrame) -> pd.DataFrame:
+    owner = df["host_id"].astype(str).map(df.attrs.get("_owner_map", {}))
+    subject = df["subject_id"].astype(str)
+    supervisor = df["subject_supervisor_id"].astype(str)
+    known = owner.notna().to_numpy()
+    owner = owner.fillna("")
+    own = known & (owner == subject).to_numpy()
+    sup = known & (supervisor != "").to_numpy() & (owner == supervisor).to_numpy()
+    ctx = pd.DataFrame(
+        {
+            "host_owner_known": known,
+            "is_sup_host": sup.to_numpy(),
+            "subject_tree_depth": subject.map(df.attrs.get("_depth_map", {})).fillna(0).astype("int8").to_numpy(),
+            "host_class": np.select([own, sup, known], [1, 2, 3], default=0).astype("int8"),
+            "session_user_mismatch": _causal_session_mismatch(df),
+            "ldap_absent_streak": _causal_ldap_absent_streak(df),
+        },
+        index=df.index,
+    )
+    ctx = pd.concat([ctx, _time_context(df)], axis=1)
+    cross_logon = (df["action_canonical"].astype(str) == "Logon").to_numpy() & known & ~own
+    ctx["recent_cross_host_count"] = _causal_recent_cross_host_count(df, cross_logon)
+    df = df.drop(columns=["is_own_host"], errors="ignore")
+    out = pd.concat([df, ctx], axis=1)
+    out["is_own_host"] = pd.array(own, dtype="boolean")
+    # Injected from the train-only host-domain table (replaces the ETL a-priori placeholder).
+    host_domain = df["host_id"].astype(str).map(df.attrs.get("_host_domain_map", {}))
+    out["cross_domain_flag"] = (host_domain.notna() & host_domain.ne(df["subject_domain"].astype(str))).to_numpy()
+    out["cross_domain_flag"] = out["cross_domain_flag"].astype(bool)
+    return out
+
+
+def apply_train_fitted_context(
+    df: pd.DataFrame,
+    owner_pc_map: dict[str, str],
+    *,
+    baseline_stats: dict[str, Any] | None = None,
+) -> pd.DataFrame:
+    """Inject `is_own_host` and graph-derived context features using train-fitted artifacts only.
+
+    `df` must be the full chronological stream (all users, all periods): the injected features are
+    strictly causal streaming states, so an event only ever sees its own past.
+    """
+    stats = baseline_stats or {}
+    ordered = df.sort_values("timestamp", kind="stable")
+    ordered.attrs["_owner_map"] = dict(owner_pc_map)
+    ordered.attrs["_host_domain_map"] = dict(stats.get("host_domain_map", {}))
+    ordered.attrs["_depth_map"] = dict(stats.get("tree_depth", {}))
+    return _finalize_context(ordered)
+
+
+def apply_causal_context_spedia(df: pd.DataFrame) -> pd.DataFrame:
+    """Label-free causal context for the zero-shot target domain (no CERT labels or future used)."""
+    ordered = df.sort_values("timestamp", kind="stable").reset_index(drop=True)
+    grp = ordered.groupby(["host_id", "subject_id"], observed=True)
+    prior_same = grp.cumcount().to_numpy()
+    prior_host = ordered.groupby("host_id", observed=True).cumcount().to_numpy()
+    known = prior_host >= 3
+    own = known & (prior_same / np.maximum(prior_host, 1) >= 0.60)
+    ordered = ordered.drop(columns=["is_own_host"], errors="ignore")
+    ordered["is_own_host"] = pd.array(own, dtype="boolean")
+    role = ordered["subject_role_tier"].astype(str).to_numpy()
+    ctx = pd.DataFrame(
+        {
+            "host_owner_known": known,
+            "is_sup_host": False,
+            "subject_tree_depth": np.where(role == RoleTier.IT_ADMIN.value, 0, 1).astype("int8"),
+            "host_class": np.select([own, known], [1, 3], default=0).astype("int8"),
+            "session_user_mismatch": _causal_session_mismatch(ordered),
+            "ldap_absent_streak": np.zeros(len(ordered), dtype=np.int8),
+        },
+        index=ordered.index,
+    )
+    ctx = pd.concat([ctx, _time_context(ordered)], axis=1)
+    ctx["recent_cross_host_count"] = _causal_recent_cross_host_count(
+        ordered, (role != RoleTier.IT_ADMIN.value) & known & ~own
+    )
+    out = pd.concat([ordered, ctx], axis=1)
+    out["cross_domain_flag"] = out["cross_domain_flag"].astype(bool)
+    return out
+
+
+__all__ = [
+    "DatasetSplits",
+    "EXTRA_CONTEXT_FIELDS",
+    "GRAPH_CONTEXT_FIELDS",
+    "apply_causal_context_spedia",
+    "apply_train_fitted_context",
+    "assert_strict_ordering",
+    "fit_dedicated_owner_pc",
+    "fit_host_domain_map",
+    "fit_subject_tree_depth",
+    "fit_train_only_artifacts",
+    "make_strict_temporal_split",
+    "select_unseen_users",
+]

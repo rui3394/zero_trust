@@ -1,0 +1,295 @@
+"""Unified Parquet exporter generating full, MVP-300, SPEDIA caches and ETL audit report."""
+
+from __future__ import annotations
+
+import json
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+from zt_engine.data.splits import fit_dedicated_owner_pc
+from zt_engine.etl.cert_adapter import (
+    UNKNOWN_DOMAIN,
+    iter_cert_canonical_chunks,
+    load_cert_answers,
+    load_point_in_time_ldap,
+    map_role_tier,
+    select_stratified_mvp_users,
+)
+from zt_engine.etl.spedia_adapter import (
+    UNLABELED_DOMAIN,
+    _PARTITION_DOMAIN,
+    transform_spedia_to_canonical,
+)
+from zt_engine.schema import ActionCanonical, RoleTier
+
+CERT_KEY = "cert_r52"
+SPEDIA_KEY = "spedia"
+
+# Dictionary-encoded columns: integer codes indexing `vocab_and_maps.json`.
+ENUM_COLUMNS: tuple[str, ...] = ("subject_role_tier", "subject_domain", "action_canonical")
+DICT_COLUMNS: tuple[str, ...] = ("subject_id", "host_id", "asset_id", "source_type")
+CODE_DTYPES: dict[str, str] = {
+    "subject_role_tier": "int8",
+    "subject_domain": "int16",
+    "action_canonical": "int8",
+    "subject_id": "int16",
+    "host_id": "int16",
+    "asset_id": "int16",
+    "source_type": "int8",
+    "subject_supervisor_id": "int16",
+    "asset_sensitivity": "int8",
+}
+SPEDIA_DOMAINS: tuple[str, ...] = (UNLABELED_DOMAIN, *sorted(_PARTITION_DOMAIN.values()))
+USB_MOUNT_ALERT = 0.4
+USB_EXE_WRITE_ALERT = 0.9
+ZSTD_LEVEL = 12
+
+
+def mb(path: str | Path) -> float:
+    return round(Path(path).stat().st_size / (1024 * 1024), 3)
+
+
+def _enum_vocab() -> dict[str, list[str]]:
+    return {
+        "subject_role_tier": [tier.value for tier in RoleTier],
+        "action_canonical": [action.value for action in ActionCanonical],
+    }
+
+
+def _encode(df: pd.DataFrame, dataset_key: str, vocab: dict[str, Any]) -> pd.DataFrame:
+    out = pd.DataFrame(index=df.index)
+    for col in ENUM_COLUMNS:
+        out[col] = pd.Categorical(df[col].astype(str), categories=vocab["enums"][col]).codes
+    for col in DICT_COLUMNS:
+        out[col] = pd.Categorical(df[col].astype(str), categories=vocab["datasets"][dataset_key][col]).codes
+    sup = df["subject_supervisor_id"].astype(str)
+    out["subject_supervisor_id"] = np.where(
+        sup == "", -1, pd.Categorical(sup, categories=vocab["datasets"][dataset_key]["subject_id"]).codes
+    )
+    out["asset_sensitivity"] = df["asset_sensitivity"].astype("int8")
+    out["timestamp"] = df["timestamp"].astype("datetime64[s]")
+    out["device_alert_level"] = df["device_alert_level"].astype("float32")
+    for col in ("eval_wazuh_level", "eval_scenario_id"):
+        if col in df:
+            out[col] = df[col].astype("int8")
+    for col in df.columns:
+        if col not in out.columns and col not in ("event_id",):
+            out[col] = df[col]
+    for col, dtype in CODE_DTYPES.items():
+        out[col] = out[col].astype(dtype)
+    eval_cols = [c for c in out.columns if c.startswith("eval_")]
+    lead = ["timestamp", "subject_id", "subject_role_tier", "subject_domain", "host_id", "is_own_host",
+            "asset_id", "asset_sensitivity", "action_canonical", "exfil_channel_flag", "device_alert_level",
+            "cross_domain_flag"]
+    rest = [c for c in out.columns if c not in lead and not c.startswith("eval_")]
+    return out[lead + rest + sorted(eval_cols)]
+
+
+def _decode(df: pd.DataFrame, dataset_key: str, vocab: dict[str, Any]) -> pd.DataFrame:
+    out = df.copy()
+    for col in ENUM_COLUMNS:
+        if col in out:
+            out[col] = pd.Categorical.from_codes(out[col].to_numpy(), vocab["enums"][col])
+    for col in DICT_COLUMNS:
+        if col in out:
+            out[col] = pd.Categorical.from_codes(out[col].to_numpy(), vocab["datasets"][dataset_key][col])
+    if "subject_supervisor_id" in out:
+        sup = out["subject_supervisor_id"].astype("int32").to_numpy()
+        users = np.asarray(vocab["datasets"][dataset_key]["subject_id"], dtype=object)
+        out["subject_supervisor_id"] = pd.Categorical(np.where(sup >= 0, users[np.clip(sup, 0, None)], ""))
+    return out
+
+
+def load_vocab(vocab_json: str | Path) -> dict[str, Any]:
+    with open(vocab_json, encoding="utf-8") as handle:
+        return json.load(handle)
+
+
+def load_canonical(parquet_path: str | Path, vocab_json: str | Path, *, dataset_key: str = CERT_KEY) -> pd.DataFrame:
+    """Load a canonical Parquet with dictionary codes resolved back to categorical labels."""
+    return _decode(pq.read_table(parquet_path).to_pandas(), dataset_key, load_vocab(vocab_json))
+
+
+def write_parquet(df: pd.DataFrame, path: str | Path) -> None:
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    table = pa.Table.from_pandas(df, preserve_index=False)
+    pq.write_table(
+        table, path, compression="zstd", compression_level=ZSTD_LEVEL, use_dictionary=False, write_statistics=True
+    )
+
+
+def _add_cert_device_alert(df: pd.DataFrame) -> None:
+    """Causal USB mount state per (user, pc): Connect mounts, Disconnect unmounts."""
+    mounted = df["usb_mounted"].astype("float32").where(df["source_type"].eq("device"))
+    mounted = mounted.groupby([df["subject_id"], df["host_id"]], sort=False).ffill().fillna(0.0)
+    exe_write = (
+        df["action_canonical"].eq("File_Write")
+        & df["exfil_channel_flag"]
+        & df["asset_id"].astype(str).str.endswith("|exe")
+    ).to_numpy()
+    df["usb_mounted"] = mounted.gt(0.5).to_numpy()
+    df["device_alert_level"] = np.where(exe_write & mounted.gt(0.5).to_numpy(), USB_EXE_WRITE_ALERT, USB_MOUNT_ALERT * mounted).astype("float32")
+
+
+def _null_rates(df: pd.DataFrame) -> dict[str, float]:
+    rates = {col: float(df[col].isna().mean()) for col in df.columns}
+    if "subject_supervisor_id" in df:
+        rates["subject_supervisor_id"] = float(df["subject_supervisor_id"].isna().mean())
+    return {k: round(v, 6) for k, v in rates.items()}
+
+
+def _cert_summary(df: pd.DataFrame) -> dict[str, Any]:
+    scenario = df["eval_scenario_id"]
+    hits = df[df["eval_is_malicious_event"]].groupby(scenario[df["eval_is_malicious_event"]]).size()
+    window = df[df["eval_is_insider_window"]].groupby(scenario[df["eval_is_insider_window"]]).size()
+    return {
+        "rows": int(len(df)),
+        "unique_users": int(df["subject_id"].nunique()),
+        "unique_insiders": int(df.loc[df["eval_scenario_id"] > 0, "subject_id"].nunique()),
+        "time_range": [str(df["timestamp"].min()), str(df["timestamp"].max())],
+        "rows_by_source": {k: int(v) for k, v in df["source_type"].value_counts().items()},
+        "malicious_event_hits_by_scenario": {int(k): int(v) for k, v in hits.items()},
+        "malicious_event_hits_total": int(df["eval_is_malicious_event"].sum()),
+        "insider_window_hits_by_scenario": {int(k): int(v) for k, v in window.items()},
+        "insider_window_hits_total": int(df["eval_is_insider_window"].sum()),
+        "decoy_hits": {
+            "benign": int((df["eval_is_decoy_hit"] & ~df["eval_is_insider_window"]).sum()),
+            "insider_window": int((df["eval_is_decoy_hit"] & df["eval_is_insider_window"]).sum()),
+        },
+        "ldap_absent_share": float((~df["subject_ldap_active"]).mean()),
+        "ldap_absent_by_insider_window": {
+            "benign": int((~df["subject_ldap_active"] & ~df["eval_is_insider_window"]).sum()),
+            "insider_window": int((~df["subject_ldap_active"] & df["eval_is_insider_window"]).sum()),
+        },
+        "supervisor_resolved_share": float((df["subject_supervisor_id"].astype(str) != "").mean()),
+        "asset_clusters": int(df["asset_id"].nunique()),
+    }
+
+
+def build_all_parquets(config: dict[str, Any], *, base_dir: str | Path = ".") -> dict[str, Any]:
+    """Execute CERT r5.2 & SPEDIA ETL, export ZSTD Parquets + vocab maps, return audit summary."""
+    base = Path(base_dir)
+    raw_cfg, proc_cfg = config["raw_data"], config["processed_data"]
+    sampling = config.get("mvp_sampling", {})
+    seed = int(config.get("project", {}).get("seed", 42))
+
+    # ---- CERT r5.2 --------------------------------------------------------------------------
+    chunks = list(iter_cert_canonical_chunks(base / raw_cfg["cert_r52_dir"]))
+    cert = pd.concat(chunks, ignore_index=True)
+    del chunks
+    for col in ("subject_id", "host_id", "asset_id", "subject_domain", "subject_role_tier", "source_type"):
+        cert[col] = cert[col].astype("category")
+    cert = cert.sort_values(["subject_id", "timestamp"], kind="stable").reset_index(drop=True)
+    _add_cert_device_alert(cert)
+
+    # Eval-only truth for `sup_pc`: an all-data owner table is allowed *as a label*, never as a feature.
+    owner_truth = fit_dedicated_owner_pc(cert)
+    host_owner = cert["host_id"].astype(str).map(owner_truth)
+    cert["eval_is_sup_pc"] = (
+        host_owner.notna()
+        & (cert["subject_supervisor_id"].astype(str) != "")
+        & (host_owner == cert["subject_supervisor_id"].astype(str))
+    ).to_numpy()
+    sup_pc_hits = cert[cert["eval_is_sup_pc"]].groupby(cert.loc[cert["eval_is_sup_pc"], "eval_scenario_id"]).size()
+
+    # ---- SPEDIA -----------------------------------------------------------------------------
+    spedia, host_map = transform_spedia_to_canonical(base / raw_cfg["spedia_csv"])
+    vocab = _build_vocab(cert, spedia, base / raw_cfg["cert_r52_dir"] / "LDAP")
+
+    ldap = load_point_in_time_ldap(base / raw_cfg["cert_r52_dir"] / "LDAP")
+    insiders, _ = load_cert_answers(base / raw_cfg["cert_r52_dir"] / "answers")
+    mvp_users = select_stratified_mvp_users(
+        ldap,
+        insiders,
+        total_users=int(sampling.get("total_users", 300)),
+        seed=seed,
+        preserve_supervisors=bool(sampling.get("preserve_supervisors", True)),
+    )
+    mvp = cert[cert["subject_id"].astype(str).isin(mvp_users)].copy()
+    cert_out, mvp_out = _encode(cert, CERT_KEY, vocab), _encode(mvp, CERT_KEY, vocab)
+    spedia_out = _encode(spedia, SPEDIA_KEY, vocab)
+
+    vocab_path = base / proc_cfg["vocab_maps_json"]
+    vocab_path.parent.mkdir(parents=True, exist_ok=True)
+    vocab_path.write_text(json.dumps(vocab, ensure_ascii=False, indent=1), encoding="utf-8")
+
+    outputs = {
+        "cert_r52_canonical": (cert_out, proc_cfg["cert_full_parquet"], CERT_KEY),
+        "cert_r52_mvp300": (mvp_out, proc_cfg["cert_parquet"], CERT_KEY),
+        "spedia_canonical": (spedia_out, proc_cfg["spedia_parquet"], SPEDIA_KEY),
+    }
+    audit: dict[str, Any] = {"generated_at": datetime.now(timezone.utc).isoformat(), "datasets": {}}
+    for name, (frame, rel, key) in outputs.items():
+        path = base / rel
+        write_parquet(frame, path)
+        audit["datasets"][name] = {"file": rel, "size_mb": mb(path), "rows": int(len(frame))}
+    audit["total_size_mb"] = round(sum(d["size_mb"] for d in audit["datasets"].values()), 3)
+    audit["datasets"]["cert_r52_canonical"].update(_cert_summary(cert))
+    audit["datasets"]["cert_r52_mvp300"].update(_cert_summary(mvp))
+    audit["datasets"]["cert_r52_canonical"]["sup_pc_truth_hits_by_scenario"] = {int(k): int(v) for k, v in sup_pc_hits.items()}
+    audit["datasets"]["cert_r52_mvp300"]["selected_users"] = {
+        "total": int(mvp["subject_id"].nunique()),
+        "insiders": int(mvp.loc[mvp["eval_scenario_id"] > 0, "subject_id"].nunique()),
+        "insiders_by_role_tier": {
+            str(k): int(v)
+            for k, v in mvp[mvp["eval_scenario_id"] > 0].groupby("subject_role_tier", observed=True)["subject_id"].nunique().items()
+        },
+        "benign_by_role_tier": {
+            str(k): int(v)
+            for k, v in ldap.assign(
+                is_insider=ldap["user_id"].isin(set(insiders["user"])), in_mvp=ldap["user_id"].isin(mvp_users)
+            ).query("~is_insider and in_mvp")
+            .drop_duplicates("user_id")
+            .assign(subject_role_tier=lambda d: d["role"].map(map_role_tier))
+            .groupby("subject_role_tier").size().items()
+        },
+    }
+    test_end = pd.Timestamp(config["split"]["test"][1]) + pd.Timedelta(days=1)
+    audit["datasets"]["cert_r52_canonical"]["rows_beyond_test_window"] = int((cert["timestamp"] >= test_end).sum())
+    sp = spedia
+    audit["datasets"]["spedia_canonical"].update(
+        {
+            "size_target_mb": 10,
+            "unique_users": int(sp["subject_id"].nunique()),
+            "unique_hosts": int(sp["host_id"].nunique()),
+            "time_range": [str(sp["timestamp"].min()), str(sp["timestamp"].max())],
+            "rows_by_action": {str(k): int(v) for k, v in sp["action_canonical"].value_counts().items()},
+            "eval_counts": {c: int(sp[c].sum()) for c in sp.columns if c.startswith("eval_is_") or c.startswith("eval_high") or c.startswith("eval_all")},
+            "null_user_rows_filled": int(sp["subject_id"].astype(str).str.startswith("unknown_").sum()),
+            "asset_clusters": int(sp["asset_id"].nunique()),
+            "domains": {str(k): int(v) for k, v in sp["subject_domain"].value_counts().items()},
+        }
+    )
+    for key, frame in (("cert_r52_canonical", cert), ("cert_r52_mvp300", mvp), ("spedia_canonical", spedia)):
+        audit["datasets"][key]["null_rates"] = _null_rates(frame)
+    audit_path = base / proc_cfg["etl_audit_json"]
+    audit_path.write_text(json.dumps(audit, ensure_ascii=False, indent=2), encoding="utf-8")
+    # Eval-only map for analysts; deliberately kept out of the vocabulary/feature namespace.
+    (vocab_path.parent / "spedia_host_anon_map_EVAL_ONLY.json").write_text(
+        json.dumps({"warning": "EVALUATION ONLY. Contains atacante/_simulation prefixes. Never a model feature.",
+                    "agent_name_to_host_id": host_map}, ensure_ascii=False, indent=1),
+        encoding="utf-8",
+    )
+    return audit
+
+
+def _build_vocab(cert: pd.DataFrame, spedia: pd.DataFrame, ldap_dir: str | Path) -> dict[str, Any]:
+    cert_domains = sorted(set(load_point_in_time_ldap(ldap_dir)["functional_unit"]) | {UNKNOWN_DOMAIN})
+    domains = cert_domains + [d for d in SPEDIA_DOMAINS if d not in cert_domains]
+    enums = _enum_vocab()
+    enums["subject_domain"] = domains
+    return {
+        "version": 1,
+        "note": "Integer codes index these lists; -1 = unknown. Eval-only maps live in a separate file.",
+        "enums": enums,
+        "datasets": {
+            CERT_KEY: {c: sorted(cert[c].astype(str).unique()) for c in DICT_COLUMNS},
+            SPEDIA_KEY: {c: sorted(spedia[c].astype(str).unique()) for c in DICT_COLUMNS},
+        },
+    }
