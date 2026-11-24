@@ -97,28 +97,68 @@ class CanonicalEventSpec:
     eval_prefix: str = EVAL_PREFIX
 
 
+# Columns M3 (behavior) may read. `device_alert_level` is deliberately absent: the Wazuh level
+# channel belongs to M2 alone. Identity columns (subject_id / host_id) are not model inputs either.
+M3_CATEGORICAL_COLUMNS: tuple[str, ...] = (
+    "subject_role_tier",
+    "subject_domain",
+    "action_canonical",
+    "asset_sensitivity",
+    "host_class",
+    "asset_cluster",
+)
+M3_NUMERIC_COLUMNS: tuple[str, ...] = (
+    "hour_sin",
+    "hour_cos",
+    "is_off_hours",
+    "is_weekend",
+    "exfil_channel_flag",
+    "cross_domain_flag",
+    "log_time_gap",
+    "recent_cross_host_count",
+)
+M3_FEATURE_COLUMNS: tuple[str, ...] = M3_CATEGORICAL_COLUMNS + M3_NUMERIC_COLUMNS
+
+# Columns read by M1 / M2 / M4 / M5 and the fusion layer (identity, device, permission, context).
+SUPPORT_MODEL_INPUT_COLUMNS: tuple[str, ...] = tuple(
+    dict.fromkeys(
+        M3_FEATURE_COLUMNS
+        + (
+            "device_alert_level",  # M2 only
+            "subject_ldap_active",
+            "ldap_absent_streak",
+            "session_user_mismatch",
+            "is_sup_host",
+            "host_owner_known",
+        )
+    )
+)
+
+
+def assert_no_leakage(feature_columns: Iterable[str], *, allow_device_alert_level: bool = False) -> None:
+    """Raise `ValueError` if any column violates the anti-leakage whitelist."""
+    violations = find_leaking_columns(feature_columns, allow_device_alert_level=allow_device_alert_level)
+    if violations:
+        raise ValueError(f"leaking / cheat columns are not allowed as model inputs: {violations}")
+
+
 def find_leaking_columns(
     feature_columns: Iterable[str], *, allow_device_alert_level: bool = False
 ) -> list[str]:
-    """Return any column names violating the T01 anti-leakage / zero-cheat whitelist."""
+    """Return any column names violating the T01 anti-leakage / zero-cheat whitelist.
+
+    Matching is on lower-cased names: `eval_` anywhere, the raw `Level` column, the raw Wazuh
+    level under any spelling, SPEDIA metadata tokens, and every cheat keyword as a substring.
+    """
     violations: list[str] = []
-    forbidden_lower = {
-        "atacante",
-        "_simulation",
-        "description",
-        "content",
-        "level",
-    }
+    forbidden_exact = {"description", "content", "level"}
+    forbidden_tokens = ("atacante", "_simulation", "wazuh_level", *FORBIDDEN_CHEAT_KEYWORDS)
     for col in feature_columns:
         low = col.lower()
-        if low.startswith(EVAL_PREFIX):
+        if EVAL_PREFIX in low:
             violations.append(col)
         elif not allow_device_alert_level and low == "device_alert_level":
             violations.append(col)
-        elif any(tok in low for tok in ("atacante", "_simulation")):
-            violations.append(col)
-        elif low in forbidden_lower:
-            violations.append(col)
-        elif any(kw in low for kw in FORBIDDEN_CHEAT_KEYWORDS):
+        elif low in forbidden_exact or any(tok in low for tok in forbidden_tokens):
             violations.append(col)
     return violations

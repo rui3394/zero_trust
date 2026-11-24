@@ -16,13 +16,43 @@ OFF_HOURS_START = 18
 OFF_HOURS_END = 8
 CROSS_HOST_WINDOW = pd.Timedelta(hours=24)
 
+# Causal host-relationship refresh (past events only; the train-fitted owner table is unchanged).
+HOST_TRAILING_WINDOW = 400  # host events looked back on for "who dominates this host now"
+HOST_MIN_EVENTS = 20  # less history than this -> relationship unknown
+DOMINANT_SHARE = 0.60  # a user holding this share of a host is its (current) main user
+STRANGER_SHARE = 0.05  # below this *cumulative* share a user is new to the host
+
+HOST_CLASS_UNKNOWN, HOST_CLASS_OWN, HOST_CLASS_SUP = 0, 1, 2
+HOST_CLASS_OTHER_DEDICATED, HOST_CLASS_SHARED = 3, 4
+HOST_CLASS_NAMES = {
+    HOST_CLASS_UNKNOWN: "unknown",
+    HOST_CLASS_OWN: "own",
+    HOST_CLASS_SUP: "supervisor",
+    HOST_CLASS_OTHER_DEDICATED: "stranger_on_other_dedicated",
+    HOST_CLASS_SHARED: "shared_or_established",
+}
+
 # Columns produced here in addition to the 6 graph-context fields.
 EXTRA_CONTEXT_FIELDS: tuple[str, ...] = (
     "is_weekend",
     "log_time_gap",
     "session_user_mismatch",
     "ldap_absent_streak",
-    "host_class",  # 0=unknown, 1=own, 2=supervisor, 3=other-known-owner
+    "host_class",  # see HOST_CLASS_NAMES
+    "host_user_cum_share",
+)
+
+# Everything the context stage writes (replaces the ETL placeholder `is_own_host`).
+CONTEXT_OUTPUT_COLUMNS: tuple[str, ...] = (
+    "is_own_host",
+    "host_owner_known",
+    "is_sup_host",
+    "subject_tree_depth",
+    "hour_of_day",
+    "is_off_hours",
+    "recent_cross_host_count",
+    *EXTRA_CONTEXT_FIELDS,
+    "cross_domain_flag",
 )
 
 
@@ -104,7 +134,7 @@ def make_strict_temporal_split(
 
 def assert_strict_ordering(splits: DatasetSplits) -> None:
     """Fail unless max(train) < min(val) <= max(val) < min(test)."""
-    tr, va, te = (s.train["timestamp"] for s in (splits.train, splits.val, splits.test))
+    tr, va, te = (part["timestamp"] for part in (splits.train, splits.val, splits.test))
     assert len(tr) and len(va) and len(te), "every partition must be non-empty"
     assert tr.max() < va.min(), "train/val overlap"
     assert va.min() <= va.max() < te.min(), "val/test overlap"
@@ -266,34 +296,120 @@ def _causal_ldap_absent_streak(df: pd.DataFrame) -> np.ndarray:
     return streak
 
 
+def _causal_host_relations(df: pd.DataFrame) -> dict[str, np.ndarray]:
+    """Per event, from the host's *past* events only: who is active on this host.
+
+    - `own_share`: the subject's share of the host's trailing `HOST_TRAILING_WINDOW` events
+    - `cum_share`: the subject's cumulative share of everything ever seen on the host
+    - `other_dom`: some other user holds >= `DOMINANT_SHARE` of the trailing window
+    - `sup_dom`: the subject's supervisor holds >= `DOMINANT_SHARE` of the trailing window
+    - `enough`: the host has at least `HOST_MIN_EVENTS` of past events
+    """
+    ts = df["timestamp"].to_numpy(dtype="datetime64[ns]").astype(np.int64)
+    host = df["host_id"].astype(str).to_numpy()
+    user = df["subject_id"].astype(str).to_numpy()
+    sup = df["subject_supervisor_id"].astype(str).to_numpy()
+    order = np.lexsort((ts, host))
+    h_sorted, u_sorted, s_sorted = host[order], user[order], sup[order]
+    starts = np.flatnonzero(np.r_[True, h_sorted[1:] != h_sorted[:-1]])
+    bounds = np.r_[starts, len(order)]
+    n = len(df)
+    out = {
+        "own_share": np.zeros(n),
+        "cum_share": np.zeros(n),
+        "other_dom": np.zeros(n, dtype=bool),
+        "sup_dom": np.zeros(n, dtype=bool),
+        "enough": np.zeros(n, dtype=bool),
+    }
+    for a, b in zip(bounds, bounds[1:]):
+        pos = np.arange(a, b)
+        length = b - a
+        actors, inv = np.unique(u_sorted[a:b], return_inverse=True)
+        total = np.minimum(pos - a, HOST_TRAILING_WINDOW)
+        shares = np.zeros((len(actors), length))
+        cum = np.zeros(length)
+        for k in range(len(actors)):
+            idx = pos[inv == k]
+            # actor events inside the trailing window (positions p - window < q < p)
+            inside = np.searchsorted(idx, pos, "left") - np.searchsorted(idx, np.maximum(pos - HOST_TRAILING_WINDOW, a), "right")
+            shares[k] = inside / np.maximum(total, 1)
+            cum[inv == k] = np.arange(len(idx))
+        rows = order[a:b]
+        column = np.arange(length)
+        diag = shares[inv, column]
+        out["own_share"][rows] = diag
+        out["cum_share"][rows] = cum / np.maximum(pos - a, 1)
+        out["enough"][rows] = total >= HOST_MIN_EVENTS
+        if len(actors) > 1:
+            others = shares.copy()
+            others[inv, column] = 0.0
+            out["other_dom"][rows] = others.max(axis=0) >= DOMINANT_SHARE
+        where = np.searchsorted(actors, s_sorted[a:b])
+        where = np.minimum(where, len(actors) - 1)
+        matched = (actors[where] == s_sorted[a:b]) & (s_sorted[a:b] != "")
+        supervisor_share = np.zeros(length)
+        supervisor_share[matched] = shares[where[matched], column[matched]]
+        out["sup_dom"][rows] = supervisor_share >= DOMINANT_SHARE
+    return out
+
+
+def _host_classes(df: pd.DataFrame, owner_pc_map: dict[str, str]) -> tuple[np.ndarray, dict[str, np.ndarray]]:
+    """Classify each event's subject-host relationship.
+
+    The train-only `dedicated_owner_pc` table decides ownership when it has an entry. A causal
+    refresh over the stream's own past covers what the table cannot know: users with no fitted
+    entry (new / held-out employees), hosts with no fitted owner, and PCs that changed hands.
+    """
+    train_owner = df["host_id"].astype(str).map(owner_pc_map)
+    has_train_owner = train_owner.notna().to_numpy()
+    subject = df["subject_id"].astype(str).to_numpy()
+    supervisor = df["subject_supervisor_id"].astype(str).to_numpy()
+    rel = _causal_host_relations(df)
+    own = (has_train_owner & (train_owner.fillna("").to_numpy() == subject)) | (
+        rel["enough"] & (rel["own_share"] >= DOMINANT_SHARE)
+    )
+    sup_host = ~own & rel["enough"] & rel["sup_dom"] & (supervisor != "")
+    stranger = rel["cum_share"] < STRANGER_SHARE
+    other_dedicated = ~own & ~sup_host & rel["enough"] & rel["other_dom"] & stranger
+    shared = ~own & ~sup_host & rel["enough"] & ~other_dedicated
+    host_class = np.select([own, sup_host, other_dedicated, shared], [1, 2, 3, 4], default=0).astype("int8")
+    return host_class, {"own": own, "sup_host": sup_host, "cum_share": rel["cum_share"]}
+
+
 def _finalize_context(df: pd.DataFrame) -> pd.DataFrame:
-    owner = df["host_id"].astype(str).map(df.attrs.get("_owner_map", {}))
+    host_class, rel = _host_classes(df, df.attrs.get("_owner_map", {}))
     subject = df["subject_id"].astype(str)
-    supervisor = df["subject_supervisor_id"].astype(str)
-    known = owner.notna().to_numpy()
-    owner = owner.fillna("")
-    own = known & (owner == subject).to_numpy()
-    sup = known & (supervisor != "").to_numpy() & (owner == supervisor).to_numpy()
+    own = rel["own"]
     ctx = pd.DataFrame(
         {
-            "host_owner_known": known,
-            "is_sup_host": sup.to_numpy(),
+            "host_owner_known": host_class != HOST_CLASS_UNKNOWN,
+            "is_sup_host": rel["sup_host"],
             "subject_tree_depth": subject.map(df.attrs.get("_depth_map", {})).fillna(0).astype("int8").to_numpy(),
-            "host_class": np.select([own, sup, known], [1, 2, 3], default=0).astype("int8"),
+            "host_class": host_class,
+            "host_user_cum_share": rel["cum_share"].astype("float32"),
             "session_user_mismatch": _causal_session_mismatch(df),
             "ldap_absent_streak": _causal_ldap_absent_streak(df),
         },
         index=df.index,
     )
     ctx = pd.concat([ctx, _time_context(df)], axis=1)
-    cross_logon = (df["action_canonical"].astype(str) == "Logon").to_numpy() & known & ~own
-    ctx["recent_cross_host_count"] = _causal_recent_cross_host_count(df, cross_logon)
+    not_own_known = (host_class != HOST_CLASS_OWN) & (host_class != HOST_CLASS_UNKNOWN)
+    ctx["recent_cross_host_count"] = _causal_recent_cross_host_count(
+        df, (df["action_canonical"].astype(str) == "Logon").to_numpy() & not_own_known
+    )
     df = df.drop(columns=["is_own_host"], errors="ignore")
     out = pd.concat([df, ctx], axis=1)
     out["is_own_host"] = pd.array(own, dtype="boolean")
-    # Injected from the train-only host-domain table (replaces the ETL a-priori placeholder).
+    # Where the train-only host-domain table has an entry it replaces the ETL a-priori
+    # placeholder; otherwise the causal value already stored on the row is kept.
     host_domain = df["host_id"].astype(str).map(df.attrs.get("_host_domain_map", {}))
-    out["cross_domain_flag"] = (host_domain.notna() & host_domain.ne(df["subject_domain"].astype(str))).to_numpy()
+    known_domain = host_domain.notna().to_numpy()
+    out["cross_domain_flag"] = (
+        out["cross_domain_flag"].astype(bool).to_numpy() if "cross_domain_flag" in out else np.zeros(len(out), dtype=bool)
+    )
+    out.loc[known_domain, "cross_domain_flag"] = (
+        host_domain[known_domain] != df["subject_domain"].astype(str)[known_domain]
+    ).to_numpy()
     out["cross_domain_flag"] = out["cross_domain_flag"].astype(bool)
     return out
 
@@ -318,40 +434,22 @@ def apply_train_fitted_context(
 
 
 def apply_causal_context_spedia(df: pd.DataFrame) -> pd.DataFrame:
-    """Label-free causal context for the zero-shot target domain (no CERT labels or future used)."""
+    """Label-free causal context for the zero-shot target domain (no CERT labels or future used).
+
+    There is no fitted owner table here, so host relationships come purely from the stream's past.
+    """
     ordered = df.sort_values("timestamp", kind="stable").reset_index(drop=True)
-    grp = ordered.groupby(["host_id", "subject_id"], observed=True)
-    prior_same = grp.cumcount().to_numpy()
-    prior_host = ordered.groupby("host_id", observed=True).cumcount().to_numpy()
-    known = prior_host >= 3
-    own = known & (prior_same / np.maximum(prior_host, 1) >= 0.60)
-    ordered = ordered.drop(columns=["is_own_host"], errors="ignore")
-    ordered["is_own_host"] = pd.array(own, dtype="boolean")
-    role = ordered["subject_role_tier"].astype(str).to_numpy()
-    ctx = pd.DataFrame(
-        {
-            "host_owner_known": known,
-            "is_sup_host": False,
-            "subject_tree_depth": np.where(role == RoleTier.IT_ADMIN.value, 0, 1).astype("int8"),
-            "host_class": np.select([own, known], [1, 3], default=0).astype("int8"),
-            "session_user_mismatch": _causal_session_mismatch(ordered),
-            "ldap_absent_streak": np.zeros(len(ordered), dtype=np.int8),
-        },
-        index=ordered.index,
-    )
-    ctx = pd.concat([ctx, _time_context(ordered)], axis=1)
-    ctx["recent_cross_host_count"] = _causal_recent_cross_host_count(
-        ordered, (role != RoleTier.IT_ADMIN.value) & known & ~own
-    )
-    out = pd.concat([ordered, ctx], axis=1)
-    out["cross_domain_flag"] = out["cross_domain_flag"].astype(bool)
-    return out
+    roles = ordered.groupby("subject_id", observed=True)["subject_role_tier"].first()
+    depth = {str(user): (0 if tier == RoleTier.IT_ADMIN.value else 1) for user, tier in roles.items()}
+    return apply_train_fitted_context(ordered, {}, baseline_stats={"tree_depth": depth})
 
 
 __all__ = [
+    "CONTEXT_OUTPUT_COLUMNS",
     "DatasetSplits",
     "EXTRA_CONTEXT_FIELDS",
     "GRAPH_CONTEXT_FIELDS",
+    "HOST_CLASS_NAMES",
     "apply_causal_context_spedia",
     "apply_train_fitted_context",
     "assert_strict_ordering",

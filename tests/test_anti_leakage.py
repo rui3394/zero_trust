@@ -1,0 +1,732 @@
+"""Mandatory anti-leakage, causality, temporal split, and Parquet contract tests."""
+
+from __future__ import annotations
+
+import json
+import re
+import sys
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import pytest
+
+# Allow running tests before editable installation (`pip install -e .`)
+ROOT = Path(__file__).resolve().parents[1]
+SRC_DIR = ROOT / "src"
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
+
+from zt_engine.schema import (  # noqa: E402
+    CANONICAL_FIELDS,
+    FORBIDDEN_CHEAT_KEYWORDS,
+    M3_FEATURE_COLUMNS,
+    SUPPORT_MODEL_INPUT_COLUMNS,
+    find_leaking_columns,
+)
+
+PROCESSED = ROOT / "data" / "processed"
+RAW = ROOT / "datasets"
+CERT_FULL = PROCESSED / "cert_r52_canonical.parquet"
+CERT_MVP = PROCESSED / "cert_r52_mvp300.parquet"
+SPEDIA = PROCESSED / "spedia_canonical.parquet"
+VOCAB = PROCESSED / "vocab_and_maps.json"
+MODELS = ("m1_identity", "m2_device", "m3_behavior", "m4_permission", "m5_context")
+# Columns of the raw logs that must never survive into a canonical Parquet.
+FORBIDDEN_RAW_COLUMNS = {
+    "content", "Content", "Description", "Full_log", "Level", "Agent_name", "Url", "Command", "Path",
+    "Filename", "file_tree", "filename", "activity", "Activity", "Action", "User", "id", "date", "pc",
+}
+
+
+def need(path: Path) -> Path:
+    """Skip (never fail) when a build artifact has not been produced on this machine yet."""
+    if not path.exists():
+        pytest.skip(f"{path.name} is missing; run `python scripts/run_etl.py` first")
+    return path
+
+
+def vocab() -> dict:
+    return json.loads(need(VOCAB).read_text(encoding="utf-8"))
+
+
+# --------------------------------------------------------------------------- 1. feature whitelist
+def test_no_forbidden_features_in_m3_inputs() -> None:
+    """Assert schema whitelist rejects cheat words, eval_* labels, metadata leaks, and Wazuh Level."""
+    safe_m3_cols = [c for c in CANONICAL_FIELDS if c != "device_alert_level"]
+    assert find_leaking_columns(safe_m3_cols) == []
+
+    unsafe_cols = [
+        "eval_is_malicious_event",
+        "Agent_name_atacante",
+        "host_simulation",
+        "Description",
+        "content",
+        "Level",
+        "device_alert_level",
+        "url_wikileaks_hit",
+        "dropbox_flag",
+        "keylogger_flag",
+    ]
+    detected = find_leaking_columns(unsafe_cols)
+    assert len(detected) == len(unsafe_cols)
+    assert len(FORBIDDEN_CHEAT_KEYWORDS) >= 6
+    for word in ("wikileaks", "dropbox", "keylogger", "jobs", "eval_wazuh_level", "atacante", "_simulation", "eval_scenario_id"):
+        assert find_leaking_columns([f"feat_{word}_flag"]) == [f"feat_{word}_flag"]
+
+
+def test_m3_and_fusion_feature_lists_are_clean() -> None:
+    """The *real* feature lists used by M3 and the fusion layer are leak-free by construction."""
+    from zt_engine.data.splits import CONTEXT_OUTPUT_COLUMNS
+    from zt_engine.models.features import M3_RAW_INPUT_COLUMNS, encode_m3, fit_feature_spec
+    from zt_engine.models.m3_behavior import M3_FEATURE_COLUMNS as M3_MODULE_COLUMNS
+
+    assert M3_MODULE_COLUMNS == M3_FEATURE_COLUMNS
+    assert find_leaking_columns(M3_FEATURE_COLUMNS) == []
+    assert find_leaking_columns(CONTEXT_OUTPUT_COLUMNS) == []
+    # The Wazuh / USB alert channel may be read by M2 alone, never by M3.
+    assert "device_alert_level" not in M3_FEATURE_COLUMNS
+    assert "device_alert_level" in SUPPORT_MODEL_INPUT_COLUMNS
+    assert find_leaking_columns(SUPPORT_MODEL_INPUT_COLUMNS, allow_device_alert_level=True) == []
+    assert find_leaking_columns(SUPPORT_MODEL_INPUT_COLUMNS) == ["device_alert_level"]
+    # Identity / label-adjacent columns are not M3 inputs either.
+    for col in ("subject_id", "host_id", "subject_ldap_active", "eval_scenario_id", "session_user_mismatch"):
+        assert col not in M3_FEATURE_COLUMNS
+
+    # And the tensor builder really only reads those columns: drop every other column and it
+    # must still produce exactly the whitelisted tensors.
+    frame = _synthetic_context_frame(n_users=2, n_events=8)
+    spec = fit_feature_spec(frame)
+    assert find_leaking_columns(M3_RAW_INPUT_COLUMNS) == [] and "asset_id" in M3_RAW_INPUT_COLUMNS
+    tensors = encode_m3(frame[list(M3_RAW_INPUT_COLUMNS)], spec)
+    assert tensors["cat"].shape == (len(frame), len(M3_FEATURE_COLUMNS) - 8) and tensors["num"].shape[1] == 8
+
+
+def test_cheat_word_switch_cannot_be_enabled() -> None:
+    from zt_engine.models.m3_behavior import BehaviorTrustModel
+
+    with pytest.raises(ValueError):
+        BehaviorTrustModel(allow_cheat_words=True)
+    assert BehaviorTrustModel().causal_only is True
+
+
+# --------------------------------------------------------------------------- 2. strict causality
+def _synthetic_context_frame(n_users: int = 24, n_events: int = 60, seed: int = 0) -> pd.DataFrame:
+    rng = np.random.RandomState(seed)
+    roles = ["ITAdmin", "Sup", "Engineer", "LineWorker", "FieldOps", "Other"]
+    actions = ["Logon", "Logoff", "File_Read", "File_Write", "Device_Event"]
+    rows = []
+    for user in range(n_users):
+        start = pd.Timestamp("2010-01-04 08:00:00") + pd.Timedelta(hours=3 * user)
+        for i in range(n_events):
+            rows.append(
+                {
+                    "timestamp": start + pd.Timedelta(minutes=17 * i),
+                    "subject_id": f"U{user:03d}",
+                    "host_id": f"PC-{user:04d}" if rng.rand() > 0.05 else "PC-9999",
+                    "asset_id": f"removable|D|{rng.choice(['doc', 'pdf', 'txt'])}",
+                    "subject_role_tier": roles[user % len(roles)],
+                    "subject_domain": "D",
+                    "action_canonical": actions[int(rng.randint(len(actions)))],
+                    "asset_sensitivity": int(rng.choice([1, 2, 3])),
+                    "host_class": int(rng.choice([1, 1, 1, 3])),
+                    "hour_of_day": int(rng.randint(6, 20)),
+                    "is_off_hours": bool(rng.rand() < 0.2),
+                    "is_weekend": bool(rng.rand() < 0.1),
+                    "exfil_channel_flag": bool(rng.rand() < 0.2),
+                    "cross_domain_flag": bool(rng.rand() < 0.1),
+                    "log_time_gap": float(rng.rand()),
+                    "recent_cross_host_count": int(rng.randint(0, 3)),
+                    "subject_supervisor_id": "",
+                    "subject_ldap_active": True,
+                    "eval_is_malicious_event": False,
+                    "eval_is_insider_window": False,
+                }
+            )
+    return pd.DataFrame(rows)
+
+
+def _fitted_m3(*, causal_only: bool, seed: int = 0):
+    import torch
+
+    from zt_engine.models.m3_behavior import M3TrainData, BehaviorTrustModel
+
+    torch.manual_seed(seed)
+    frame = _synthetic_context_frame(seed=seed)
+    model = BehaviorTrustModel(causal_only=causal_only, window_size=20, hidden_dim=16, device="cpu")
+    model.fit(M3TrainData(df=frame, loss_mask=np.ones(len(frame), dtype=bool)), epochs=1, batch_size=16, seed=seed)
+    return model
+
+
+def _perturb_later_steps(base: pd.DataFrame, t: int, rng: np.random.RandomState) -> pd.DataFrame:
+    later = base.copy()
+    idx = np.arange(t + 1, len(base))
+    later.loc[idx, "action_canonical"] = rng.choice(["Logon", "File_Write", "Device_Event"], size=len(idx))
+    later.loc[idx, "hour_of_day"] = rng.randint(0, 24, size=len(idx))
+    later.loc[idx, "host_class"] = rng.choice([0, 1, 3, 4], size=len(idx))
+    later.loc[idx, "asset_sensitivity"] = rng.choice([1, 2, 3], size=len(idx))
+    later.loc[idx, "exfil_channel_flag"] = rng.rand(len(idx)) < 0.5
+    later.loc[idx, "recent_cross_host_count"] = rng.randint(0, 9, size=len(idx))
+    later.loc[idx, "log_time_gap"] = rng.rand(len(idx))
+    later.loc[idx, "asset_id"] = [f"removable|D|{e}" for e in rng.choice(["exe", "zip"], size=len(idx))]
+    return later
+
+
+@pytest.mark.parametrize("seed", [0, 1, 2])
+def test_strict_causal_masking(seed: int) -> None:
+    """Verify perturbing step >= t+1 leaves step t risk score unchanged (< 1e-6)."""
+    model = _fitted_m3(causal_only=True, seed=seed)
+    rng = np.random.RandomState(seed)
+    n = 20
+    base = _synthetic_context_frame(n_users=1, n_events=n, seed=seed + 100)
+    t = int(rng.randint(0, n - 1))
+
+    before = model.score_frame(base)
+    after = model.score_frame(_perturb_later_steps(base, t, rng))
+    # Everything up to and including step t must be independent of the future.
+    assert np.max(np.abs(before.trust[: t + 1] - after.trust[: t + 1])) < 1e-6
+    assert np.max(np.abs(before.confidence[: t + 1] - after.confidence[: t + 1])) < 1e-6
+    assert np.max(np.abs(before.extras["nll_ratio"][: t + 1] - after.extras["nll_ratio"][: t + 1])) < 1e-6
+
+    # The assertion is not vacuous: the non-causal ablation (full attention + bidirectional
+    # recurrence) really does leak the future into step t.
+    control = _fitted_m3(causal_only=False, seed=seed)
+    clean = control.score_frame(base)
+    leaked = max(np.max(np.abs(clean.trust[: t + 1] - control.score_frame(_perturb_later_steps(base, t, rng)).trust[: t + 1])) for _ in range(5))
+    assert leaked > 1e-6
+
+
+def test_explicit_graph_is_strictly_lower_triangular() -> None:
+    from zt_engine.data.graph_builder import build_causal_subsession_window, causal_mask
+
+    rng = np.random.RandomState(0)
+    adj, feats = build_causal_subsession_window(rng.rand(20, 6), window_size=50, host_codes=rng.randint(0, 3, 20), asset_codes=rng.randint(0, 3, 20))
+    assert feats.shape == (20, 6) and adj.shape == (20, 20)
+    assert np.count_nonzero(adj[np.triu_indices(20, k=1)]) == 0  # j > i is exactly zero
+    assert np.allclose(adj.sum(axis=1), 1.0) and (adj > 0).sum(axis=1).min() >= 1
+    adj_long, feats_long = build_causal_subsession_window(rng.rand(80, 6), window_size=50)
+    assert feats_long.shape == (50, 6) and adj_long.shape == (50, 50)  # only the most recent 50
+    assert np.count_nonzero(adj_long[np.triu_indices(50, k=1)]) == 0
+    assert causal_mask(4).tolist() == [
+        [True, False, False, False], [True, True, False, False], [True, True, True, False], [True, True, True, True],
+    ]
+
+
+def test_windows_never_mix_subjects_or_exceed_size() -> None:
+    from zt_engine.models.features import build_windows
+
+    frame = _synthetic_context_frame(n_users=5, n_events=123)
+    windows = build_windows(frame, window_size=50)
+    assert windows.n_windows == 5 * 3
+    assert np.diff(windows.offsets).max() <= 50
+    users = frame["subject_id"].astype(str).to_numpy()[windows.order]
+    for a, b in zip(windows.offsets, windows.offsets[1:]):
+        assert len(set(users[a:b])) == 1
+    with pytest.raises(ValueError):
+        build_windows(frame, window_size=0)
+
+
+# --------------------------------------------------------------------------- 3. temporal split & owner table
+def _tiny_org_frame() -> pd.DataFrame:
+    rows = []
+    plan = {  # user: (role, pc, logons in train, logons in val, logons in test)
+        "A": ("Engineer", "PC-1", 6, 5, 2),
+        "B": ("Engineer", "PC-1", 4, 20, 1),
+        "C": ("ITAdmin", "PC-2", 100, 3, 3),
+        "D": ("Engineer", "PC-3", 50, 10, 10),
+    }
+    for user, (role, pc, n_train, n_val, n_test) in plan.items():
+        for period, start, count in (("train", "2010-02-01", n_train), ("val", "2010-11-02", n_val), ("test", "2011-02-01", n_test)):
+            for i in range(count):
+                rows.append(
+                    {
+                        "timestamp": pd.Timestamp(start) + pd.Timedelta(hours=i),
+                        "subject_id": user,
+                        "host_id": pc,
+                        "subject_role_tier": role,
+                        "subject_domain": "D",
+                        "action_canonical": "Logon",
+                        "asset_sensitivity": 3,
+                        "subject_supervisor_id": "B" if user == "A" else "",
+                        "subject_ldap_active": True,
+                        "eval_is_malicious_event": False,
+                    }
+                )
+    return pd.DataFrame(rows).sort_values("timestamp", kind="stable").reset_index(drop=True)
+
+
+SPLIT_CFG = {
+    "train": ["2010-01-01", "2010-10-31"], "val": ["2010-11-01", "2010-12-31"],
+    "test": ["2011-01-01", "2011-05-31"], "unseen_user_ratio": 0.25,
+}
+
+
+def test_strict_temporal_split_and_train_only_pc_owner() -> None:
+    """Verify chronological split ordering and train-only non-ITAdmin `dedicated_owner_pc` fit."""
+    from zt_engine.data.splits import fit_dedicated_owner_pc, fit_train_only_artifacts, make_strict_temporal_split
+
+    frame = _tiny_org_frame()
+    train = frame[frame["timestamp"] < "2010-11-01"]
+    train.attrs["split"] = "train"
+    artifacts = fit_train_only_artifacts(train)
+
+    # (a) ownership uses train logons only, never ITAdmin logons, and needs >= 60% share.
+    assert fit_dedicated_owner_pc(train, threshold=0.60) == {"PC-1": "A", "PC-3": "D"}  # PC-2 is ITAdmin-only
+    assert artifacts["owner_pc_map"] == {"PC-1": "A", "PC-3": "D"}
+    assert fit_dedicated_owner_pc(train, threshold=0.90) == {"PC-3": "D"}  # A holds 60%, not 90%
+
+    # (b) the fitter refuses anything that is not tagged as the train partition.
+    for name in ("val", "test"):
+        part = frame.copy()
+        part.attrs["split"] = name
+        with pytest.raises(ValueError):
+            fit_dedicated_owner_pc(part)
+
+    # (c) strict chronological ordering, and the cold-start holdout touches neither fit nor val.
+    splits = make_strict_temporal_split(frame, SPLIT_CFG, seed=42)
+    assert splits.train["timestamp"].max() < splits.val["timestamp"].min() <= splits.val["timestamp"].max() < splits.test["timestamp"].min()
+    assert len(splits.unseen_users) == 1
+    assert not splits.train["subject_id"].isin(splits.unseen_users).any()
+    assert not splits.val["subject_id"].isin(splits.unseen_users).any()
+    assert splits.unseen_users_test["subject_id"].isin(splits.unseen_users).all()
+    assert len(splits.test) == len(splits.unseen_users_test) + len(splits.test[~splits.test["subject_id"].isin(splits.unseen_users)])
+    assert make_strict_temporal_split(frame, SPLIT_CFG, seed=42).unseen_users == splits.unseen_users  # deterministic
+
+    # (d) injection for val/test rows reads the train-fitted table; it never refits on them.
+    from zt_engine.data.splits import apply_train_fitted_context
+
+    owner_map = artifacts["owner_pc_map"]
+    val_rows = frame[(frame["timestamp"] >= "2010-11-01") & (frame["timestamp"] < "2011-01-01")]
+    injected = apply_train_fitted_context(val_rows, owner_map, baseline_stats=artifacts)
+    a_rows = injected[injected["subject_id"] == "A"]
+    assert a_rows["is_own_host"].all() and (a_rows["host_class"] == 1).all()
+    # B floods PC-1 with 20 validation logons: the train-fitted table still says PC-1 is A's.
+    assert owner_map == {"PC-1": "A", "PC-3": "D"}
+    assert not injected[injected["subject_id"] == "B"]["is_own_host"].iloc[0]
+    assert injected["cross_domain_flag"].dtype == bool
+
+
+def test_host_relationship_refresh_is_causal_and_stranger_aware() -> None:
+    """Host classes come from the stream's own past; a newcomer to somebody's PC is a stranger."""
+    from zt_engine.data.splits import HOST_CLASS_OTHER_DEDICATED, HOST_CLASS_OWN, _host_classes
+
+    rows = []
+    base = pd.Timestamp("2010-01-04 08:00:00")
+    for i in range(1000):  # the owner works on PC-1 all the time
+        rows.append((base + pd.Timedelta(hours=i), "owner", "PC-1", "Engineer", ""))
+    for i in range(30):  # a newcomer logs on later
+        rows.append((pd.Timestamp("2010-06-01 08:00:00") + pd.Timedelta(hours=i), "newbie", "PC-1", "Engineer", ""))
+    for i in range(60):  # and a supervisor has a PC of their own
+        rows.append((base + pd.Timedelta(hours=i), "boss", "PC-2", "Sup", ""))
+    frame = pd.DataFrame(rows, columns=["timestamp", "subject_id", "host_id", "subject_role_tier", "subject_supervisor_id"])
+    frame["subject_supervisor_id"] = np.where(frame["subject_id"] == "owner", "boss", "")
+    frame = frame.sort_values("timestamp", kind="stable").reset_index(drop=True)
+
+    owner_map = {"PC-1": "owner", "PC-2": "boss"}
+    host_class, rel = _host_classes(frame, owner_map)
+    by_pair = pd.Series(host_class).groupby([frame["subject_id"], frame["host_id"]]).first()
+    assert by_pair[("owner", "PC-1")] == HOST_CLASS_OWN and by_pair[("boss", "PC-2")] == HOST_CLASS_OWN
+    # A newcomer on the owner's dedicated PC: a stranger, not "own".
+    assert (host_class[frame["subject_id"].to_numpy() == "newbie"] == HOST_CLASS_OTHER_DEDICATED).all()
+    # Causality: the class of an event never depends on later events.
+    truncated = frame[frame["timestamp"] < "2010-06-02"]
+    early, _ = _host_classes(truncated, owner_map)
+    assert (early == host_class[: len(truncated)]).all()
+
+
+# --------------------------------------------------------------------------- real-data contracts
+def test_real_data_split_boundaries_and_owner_purity() -> None:
+    """Full CERT topology: strict ordering, owner table free of ITAdmin / held-out users."""
+    import pyarrow.parquet as pq
+
+    from zt_engine.data.splits import assert_strict_ordering
+    from zt_engine.etl.build_parquet import load_canonical
+    from zt_engine.pipeline import load_config, load_topology_source, prepare_cert
+
+    need(CERT_MVP), need(CERT_FULL), need(VOCAB)
+    config = load_config(ROOT / "configs" / "mvp_local_cpu.yaml")
+    cert = load_canonical(CERT_MVP, VOCAB)
+    prepared = prepare_cert(cert, config, topology_source=load_topology_source(CERT_FULL))
+    splits, artifacts = prepared.splits, prepared.artifacts
+    assert_strict_ordering(splits)
+    assert splits.train["timestamp"].max() < pd.Timestamp("2010-11-01")
+    assert splits.test["timestamp"].min() >= pd.Timestamp("2011-01-01")
+    assert prepared.ctx["timestamp"].max() < pd.Timestamp("2011-06-01")
+
+    owner = artifacts["owner_pc_map"]
+    roles = prepared.ctx.groupby("subject_id", observed=True)["subject_role_tier"].first()
+    assert owner, "owner table must not be empty"
+    assert not (roles.reindex(list(owner.values())) == "ITAdmin").any()
+    assert not set(owner.values()) & set(splits.unseen_users)
+    assert artifacts["fit_split"] == "train" and artifacts["fit_scope"] == "full_train_stream"
+
+    # Independent recomputation from the coded Parquet: train period, seen users, non-admin
+    # logons that are not answer-keyed malicious events, >= 60% share of the PC.
+    table = pq.read_table(
+        CERT_FULL, columns=["timestamp", "subject_id", "host_id", "action_canonical", "subject_role_tier", "eval_is_malicious_event"]
+    ).to_pandas()
+    book = vocab()
+    users, hosts = book["datasets"]["cert_r52"]["subject_id"], book["datasets"]["cert_r52"]["host_id"]
+    unseen_codes = {users.index(u) for u in splits.unseen_users}
+    rows = table[
+        (table["timestamp"] >= "2010-01-01") & (table["timestamp"] < "2010-11-01")
+        & (table["action_canonical"] == book["enums"]["action_canonical"].index("Logon"))
+        & (table["subject_role_tier"] != book["enums"]["subject_role_tier"].index("ITAdmin"))
+        & ~table["subject_id"].isin(unseen_codes)
+        & ~table["eval_is_malicious_event"]
+    ]
+    counts = rows.groupby(["host_id", "subject_id"]).size().rename("n").reset_index()
+    counts["share"] = counts["n"] / counts.groupby("host_id")["n"].transform("sum")
+    top = counts[counts["share"] >= 0.60].sort_values(["share", "n"], ascending=False).drop_duplicates("host_id")
+    expected = {hosts[h]: users[u] for h, u in zip(top["host_id"], top["subject_id"])}
+    assert expected == owner
+
+
+def test_real_data_point_in_time_ldap() -> None:
+    """Later LDAP state is never attributed to earlier events."""
+    from zt_engine.etl.build_parquet import load_canonical
+
+    need(CERT_FULL)
+    ldap_dir = RAW / "cert_r5.2" / "LDAP"
+    if not ldap_dir.exists():
+        pytest.skip("raw LDAP snapshots not available")
+    frames, name_to_id = [], {}
+    for path in sorted(ldap_dir.glob("*.csv")):
+        year, month = (int(p) for p in path.stem.split("-"))
+        snap = pd.read_csv(path, dtype=str).fillna("")
+        name_to_id.update(dict(zip(snap["employee_name"], snap["user_id"])))
+        snap["month_idx"] = year * 12 + month
+        frames.append(snap[["month_idx", "user_id", "role", "supervisor"]])
+    ldap = pd.concat(frames, ignore_index=True)
+    df = load_canonical(CERT_FULL, VOCAB)
+    month = (df["timestamp"].dt.year * 12 + df["timestamp"].dt.month).rename("month_idx")
+
+    # (a) `subject_ldap_active` is exactly "on the roster of the event's own month".
+    roster = pd.MultiIndex.from_frame(ldap.drop_duplicates(["user_id", "month_idx"])[["user_id", "month_idx"]])
+    on_roster = pd.MultiIndex.from_frame(pd.DataFrame({"user_id": df["subject_id"].astype(str), "month_idx": month})).isin(roster)
+    assert (on_roster == df["subject_ldap_active"].to_numpy()).all()
+
+    # (b) nobody is flagged "left the company" before their last roster month.
+    last = ldap.groupby("user_id")["month_idx"].max()
+    inactive = ~df["subject_ldap_active"].to_numpy()
+    assert inactive.any()
+    assert (month[inactive].to_numpy() > last.reindex(df["subject_id"].astype(str)[inactive]).to_numpy()).all()
+
+    # (c) the supervisor of an event is the one in force during that event's month.
+    changed = ldap.drop_duplicates(["user_id", "supervisor"]).groupby("user_id").size()
+    changed = changed[changed > 1].index
+    assert len(changed) >= 1
+    for user in list(changed)[:3]:
+        rows = df[df["subject_id"].astype(str) == user].sort_values("timestamp")
+        snap = ldap[ldap["user_id"] == user].drop_duplicates("month_idx").sort_values("month_idx")
+        months = rows["timestamp"].dt.year * 12 + rows["timestamp"].dt.month
+        expected = [
+            (snap.loc[snap["month_idx"] <= m, "supervisor"].iloc[-1] if (snap["month_idx"] <= m).any() else snap["supervisor"].iloc[0])
+            for m in months
+        ]
+        truth = [name_to_id.get(name, "") for name in expected]
+        assert (rows["subject_supervisor_id"].astype(str).to_numpy() == np.array(truth, dtype=object)).all(), user
+
+
+def test_parquet_size_and_schema_contract() -> None:
+    """Verify canonical 12-field schema and exported Parquet footprint <= 150 MB."""
+    assert len(CANONICAL_FIELDS) == 12
+    need(CERT_FULL), need(CERT_MVP), need(SPEDIA), need(VOCAB)
+    import pyarrow.parquet as pq
+
+    book = vocab()
+    for path, key, limit_mb in ((CERT_FULL, "cert_r52", 120.0), (CERT_MVP, "cert_r52", 120.0), (SPEDIA, "spedia", 10.0)):
+        names = set(pq.read_schema(path).names)
+        assert set(CANONICAL_FIELDS) <= names, path.name
+        assert not names & FORBIDDEN_RAW_COLUMNS, path.name
+        assert names - set(CANONICAL_FIELDS), path.name  # eval_* + context columns live next to the 12
+        # Every ground-truth column lives under the `eval_` namespace, and nothing else does.
+        assert {c for c in names if c.startswith("eval_")} == {c for c in names if c in _eval_columns(key)}
+        text = json.dumps(book["datasets"][key]) + json.dumps(book["enums"])
+        assert "atacante" not in text and "_simulation" not in text
+        for word in ("wikileaks", "dropbox", "keylogger"):
+            assert word not in text.lower()
+        size_mb = path.stat().st_size / (1024 * 1024)
+        assert size_mb <= limit_mb, f"{path.name}: {size_mb:.1f} MB"
+        assert pq.read_metadata(path).num_rows > 0
+    total_mb = (CERT_FULL.stat().st_size + SPEDIA.stat().st_size) / (1024 * 1024)
+    assert total_mb <= 150.0, f"CERT full + SPEDIA = {total_mb:.1f} MB"
+    assert (CERT_FULL.stat().st_size + CERT_MVP.stat().st_size + SPEDIA.stat().st_size) / (1024 * 1024) < 150.0
+
+    # The anonymization order must not encode the attacker / simulation prefixes.
+    anon = json.loads((PROCESSED / "spedia_host_anon_map_EVAL_ONLY.json").read_text(encoding="utf-8"))["agent_name_to_host_id"]
+    assert set(anon.values()) == set(book["datasets"]["spedia"]["host_id"])
+    assert all(re.fullmatch(r"SPEDIA_H\d{3}", h) for h in anon.values())
+    numbers = np.array(sorted(int(host[-3:]) for name, host in anon.items() if name.startswith("atacante")))
+    ranks = numbers / len(anon)
+    assert 0.25 < ranks.mean() < 0.75  # attacker hosts are spread over the numbering space
+
+    # CERT leaves `is_own_host` unfitted at ETL time; `splits.py` injects it from the train split.
+    assert pq.read_table(CERT_FULL, columns=["is_own_host"]).to_pandas()["is_own_host"].isna().all()
+    audit = json.loads(need(PROCESSED / "etl_audit_report.json").read_text(encoding="utf-8"))
+    assert audit["total_size_mb"] <= 150.0
+    assert audit["datasets"]["cert_r52_mvp300"]["selected_users"]["total"] == 300
+    assert audit["datasets"]["cert_r52_mvp300"]["selected_users"]["insiders"] == 99
+
+
+def _eval_columns(key: str) -> set[str]:
+    cert = {"eval_is_malicious_event", "eval_is_insider_window", "eval_scenario_id", "eval_is_decoy_hit", "eval_is_sup_pc", "eval_is_itadmin"}
+    spedia = {
+        "eval_is_simulation", "eval_is_attacker_host", "eval_wazuh_level", "eval_is_high_risk_cmd",
+        "eval_is_system_tamper", "eval_high_conf_malicious", "eval_all_alert_ge7",
+    }
+    return cert if key == "cert_r52" else spedia
+
+
+def test_etl_labels_match_official_answers() -> None:
+    need(CERT_FULL)
+    import pyarrow.parquet as pq
+
+    answers = RAW / "cert_r5.2" / "answers"
+    if not answers.exists():
+        pytest.skip("raw answers not available")
+    ids: set[str] = set()
+    for scenario in (1, 2, 3, 4):
+        for path in sorted((answers / f"r5.2-{scenario}").glob("*.csv")):
+            events = pd.read_csv(path, header=None, usecols=[0, 1], dtype=str)
+            ids.update(events.loc[events[0].isin(["logon", "device", "file"]), 1].str.strip("{} "))
+    df = pq.read_table(CERT_FULL, columns=["eval_is_malicious_event", "eval_scenario_id"]).to_pandas()
+    assert int(df["eval_is_malicious_event"].sum()) == len(ids)
+    assert set(df.loc[df["eval_is_malicious_event"], "eval_scenario_id"].unique()) == {1, 2, 3, 4}
+    # Two label protocols coexist: exact malicious events are a subset of ... neither contains the other.
+    both = pq.read_table(CERT_FULL, columns=["eval_is_malicious_event", "eval_is_insider_window"]).to_pandas()
+    assert int(both["eval_is_malicious_event"].sum()) < int(both["eval_is_insider_window"].sum())
+
+
+def test_spedia_host_anonymity_and_label_separation() -> None:
+    need(SPEDIA)
+    import pyarrow.parquet as pq
+
+    frame = pq.read_table(SPEDIA).to_pandas()
+    book = vocab()
+    for col in ("subject_role_tier", "subject_domain", "action_canonical"):
+        assert frame[col].min() >= 0 and frame[col].max() < len(book["enums"][col])
+    users = np.asarray(book["datasets"]["spedia"]["subject_id"], dtype=object)
+    subjects = users[frame["subject_id"].to_numpy()]
+    assert not any("(uid=" in u for u in subjects)
+    unknown = [u for u in subjects if u.startswith("unknown_")]
+    assert unknown and all(re.fullmatch(r"unknown_SPEDIA_H\d{3}", u) for u in unknown)
+    assert all(re.fullmatch(r"SPEDIA_H\d{3}", h) for h in np.asarray(book["datasets"]["spedia"]["host_id"])[frame["host_id"].to_numpy()])
+    # `atacante` rows are positives under the high-confidence protocol; Level >= 7 is its own protocol.
+    assert frame.loc[frame["eval_is_attacker_host"], "eval_high_conf_malicious"].all()
+    assert (frame["eval_high_conf_malicious"] <= (frame["eval_is_attacker_host"] | (frame["eval_wazuh_level"] >= 7))).all()
+    # The alert channel is the normalized level (M2 only) and is never the raw level itself.
+    assert frame["device_alert_level"].between(0.0, 1.0).all()
+    assert not np.array_equal(frame["device_alert_level"].to_numpy(), frame["eval_wazuh_level"].to_numpy())
+
+
+# --------------------------------------------------------------------------- fusion / policy / PEP
+def test_fusion_hard_gate_is_non_compensatory() -> None:
+    from zt_engine.engine.fusion import fuse_frame_scores, fuse_model_scores
+    from zt_engine.models.base import FrameScores, ModelScore
+
+    perfect = {name: ModelScore(1.0, 1.0, [], name) for name in MODELS}
+    clean = fuse_model_scores(perfect)
+    assert clean.trust_score == pytest.approx(1.0) and not clean.hard_gated and clean.uncertainty == pytest.approx(0.0)
+    for gate in ("m1_identity", "m2_device", "m4_permission"):
+        gated = fuse_model_scores(perfect, hard_gate_flags={gate: True})
+        assert gated.trust_score == 0.0 and gated.hard_gated and gate in (gated.gate_reason or "")
+    # Low trust in one model is not a veto by itself; it is weighed against the others ...
+    weak = dict(perfect, m3_behavior=ModelScore(0.0, 1.0, [], "m3_behavior"))
+    assert 0.0 < fuse_model_scores(weak).trust_score < 1.0
+    # ... and confidence scales how much a model contributes.
+    sure = dict(perfect, m2_device=ModelScore(0.0, 1.0, [], "m2_device"))
+    unsure = dict(perfect, m2_device=ModelScore(0.0, 0.1, [], "m2_device"))
+    assert fuse_model_scores(sure).trust_score < fuse_model_scores(unsure).trust_score
+
+    n = 3
+    frame = {name: FrameScores(np.ones(n), np.ones(n), np.zeros(n, dtype=bool), [[] for _ in range(n)]) for name in MODELS}
+    fused = fuse_frame_scores(frame)
+    assert np.allclose(fused["trust_fused"], 1.0) and not fused["hard_gated"].any()
+    gated = fuse_frame_scores(frame, gate_mask=np.array([False, True, False]))
+    assert gated["trust_fused"].tolist()[:2] == [1.0, 0.0] and gated["hard_gated"].tolist() == [False, True, False]
+
+
+def test_hard_gates_are_explicit_rules_with_zero_score() -> None:
+    from zt_engine.engine.gates import ALL_HARD_GATES, GATE_ADMIN_SUP_HOST, GATE_FOREIGN_HOST, compute_hard_gates
+    from zt_engine.models.base import FrameScores
+
+    n = 4
+    frame = pd.DataFrame(
+        {
+            "subject_role_tier": ["Engineer", "Engineer", "ITAdmin", "Engineer"],
+            "action_canonical": ["File_Read", "Logon", "File_Write", "File_Read"],
+            "host_class": [3, 3, 3, 1],
+            "is_off_hours": [False, False, True, True],
+            "is_sup_host": [False, False, True, False],
+            "asset_sensitivity": [1, 1, 1, 1],
+        }
+    )
+    scores = {
+        name: FrameScores(np.ones(n), np.ones(n), np.zeros(n, dtype=bool), [[] for _ in range(n)])
+        for name in MODELS
+    }
+    report = compute_hard_gates(frame, scores, enabled=(GATE_FOREIGN_HOST,))
+    assert report.mask.tolist() == [True, False, False, False] and report.reason[0] == GATE_FOREIGN_HOST
+    everything = compute_hard_gates(frame, scores)
+    assert everything.reason.tolist() == [GATE_FOREIGN_HOST, "", GATE_ADMIN_SUP_HOST, ""]  # a logon alone is not a data access
+    assert {GATE_FOREIGN_HOST, GATE_ADMIN_SUP_HOST} <= set(ALL_HARD_GATES)
+    none = compute_hard_gates(frame, scores, enabled=())
+    assert not none.mask.any() and (none.reason == "").all()
+
+
+def test_policy_fail_close_and_safety_guards() -> None:
+    from zt_engine.engine.fusion import FusedTrustResult
+    from zt_engine.engine.mock_pep import DecisionAction
+    from zt_engine.engine.policy_sazt import SAZTPolicyEngine
+
+    policy = SAZTPolicyEngine()
+    trusted = FusedTrustResult(0.95, 0.0, False)
+    risky = FusedTrustResult(0.10, 0.0, False)
+    gated = FusedTrustResult(0.0, 0.0, True, "GATE_X")
+    c1_read = {"asset_sensitivity": 1, "action_canonical": "File_Read", "asset_id": "decoy|doc"}
+    assert policy.evaluate(trusted, c1_read) is DecisionAction.ALLOW
+    assert policy.evaluate(FusedTrustResult(0.85, 0.0, False), c1_read) is DecisionAction.MASK
+    assert policy.evaluate(risky, c1_read) is DecisionAction.STEP_UP_AUTH  # decoy read, no export channel
+    assert policy.evaluate(gated, c1_read) is DecisionAction.BLOCK  # a hard gate is never softened
+    write = {"asset_sensitivity": 1, "action_canonical": "File_Write", "asset_id": "decoy|doc", "exfil_channel_flag": False}
+    assert policy.evaluate(risky, write) is DecisionAction.BLOCK
+    export = {"asset_sensitivity": 1, "action_canonical": "File_Read", "asset_id": "decoy|doc", "exfil_channel_flag": True}
+    assert policy.evaluate(risky, export) is DecisionAction.BLOCK
+    operator = {"asset_sensitivity": 2, "action_canonical": "File_Read", "asset_id": "x", "subject_role_tier": "LineWorker", "host_class": 1}
+    assert policy.evaluate(risky, operator) is DecisionAction.STEP_UP_AUTH  # never stop the line
+    # Engine timeout: c1 and privileged operations fail closed; own-HMI monitoring degrades safely.
+    assert policy.evaluate(trusted, c1_read, engine_timeout=True) is DecisionAction.BLOCK
+    assert policy.evaluate(trusted, {"asset_sensitivity": 3, "action_canonical": "File_Read", "subject_role_tier": "ITAdmin"}, engine_timeout=True) is DecisionAction.BLOCK
+    assert policy.evaluate(trusted, operator, engine_timeout=True) is DecisionAction.ALLOW
+    assert policy.evaluate(trusted, {"asset_sensitivity": 3, "action_canonical": "File_Read"}, engine_timeout=True) is DecisionAction.STEP_UP_AUTH
+
+    # Vectorized path agrees with the single-event path, including "guard never overrides a gate".
+    frame = pd.DataFrame(
+        [dict(c1_read, subject_role_tier="Engineer", host_class=1, exfil_channel_flag=False), dict(write, subject_role_tier="Engineer", host_class=1, exfil_channel_flag=False),
+         dict(export, subject_role_tier="Engineer", host_class=1, exfil_channel_flag=True), dict(operator, exfil_channel_flag=False),
+         dict(c1_read, asset_id="doc", subject_role_tier="Engineer", host_class=1, exfil_channel_flag=False)]
+    )
+    actions = policy.evaluate_frame(frame, np.full(5, 0.10), np.array([True, False, False, False, False]))
+    assert [a.value for a in actions] == ["BLOCK", "BLOCK", "BLOCK", "STEP_UP_AUTH", "BLOCK"]
+    singles = [policy.evaluate(gated if i == 0 else risky, row).value for i, row in enumerate(frame.to_dict("records"))]
+    assert all(type(a) is DecisionAction for a in actions)  # numpy must not degrade the Enum to str
+    assert singles == ["BLOCK", "BLOCK", "BLOCK", "STEP_UP_AUTH", "BLOCK"]
+
+
+def test_policy_thresholds_are_quantiles_of_benign_scores() -> None:
+    from zt_engine.engine.policy_sazt import SAZTPolicyEngine
+    from zt_engine.eval.metrics import calibrate_threshold
+
+    rng = np.random.RandomState(0)
+    benign = rng.rand(10_000) ** 3
+    assert calibrate_threshold(benign, 0.01) == pytest.approx(np.quantile(benign, 0.99), abs=1e-9)
+    assert calibrate_threshold(np.array([]), 0.01) == 1.0
+    policy = SAZTPolicyEngine(block_trust=0.6, step_up_trust=0.8)
+    frame = pd.DataFrame(
+        {
+            "asset_sensitivity": [3] * 4, "action_canonical": ["File_Read"] * 4, "asset_id": ["x"] * 4,
+            "exfil_channel_flag": [False] * 4, "host_class": [3] * 4, "subject_role_tier": ["Engineer"] * 4,
+        }
+    )
+    out = policy.evaluate_frame(frame, np.array([0.59, 0.61, 0.81, 0.99]), np.zeros(4, dtype=bool))
+    assert [a.value for a in out] == ["BLOCK", "STEP_UP_AUTH", "ALLOW", "ALLOW"]
+
+
+def test_mock_pep_mode1_fallback_and_label_upgrade() -> None:
+    from zt_engine.engine.mock_pep import DecisionAction, MockDualLayerPEP, PEPMode
+
+    gateway_only = MockDualLayerPEP(PEPMode.MODE1_GATEWAY_ONLY, default_ttl_sec=300)
+    dual = MockDualLayerPEP(PEPMode.MODE2_DUAL_LAYER, default_ttl_sec=300)
+
+    # Field-level masking is beyond a T02 gateway: it must never degrade into a silent allow.
+    c1 = gateway_only.enforce("u1", "asset_c1", DecisionAction.MASK, asset_sensitivity=1)
+    assert c1.fallback_triggered and c1.executed_action is DecisionAction.BLOCK
+    c2 = gateway_only.enforce("u2", "asset_c2", DecisionAction.MASK, asset_sensitivity=2)
+    assert c2.fallback_triggered and c2.executed_action is DecisionAction.STEP_UP_AUTH
+    assert gateway_only.enforce("u2", "a", DecisionAction.STEP_UP_AUTH, asset_sensitivity=2).executed_action is DecisionAction.STEP_UP_AUTH
+    in_dual = dual.enforce("u1", "asset_c1", DecisionAction.MASK, asset_sensitivity=1)
+    assert in_dual.executed_action is DecisionAction.MASK and not in_dual.fallback_triggered
+    # A stale decision cached under the old label is never reused.
+    assert not dual.enforce("u1", "asset_c1", DecisionAction.MASK, asset_sensitivity=2).cache_hit
+
+    # High risk: T02 tears down every cached flow of the subject.
+    for asset in ("a", "b"):
+        gateway_only.enforce("u3", asset, DecisionAction.ALLOW, asset_sensitivity=3)
+    assert gateway_only.enforce("u3", "a", DecisionAction.ALLOW, asset_sensitivity=3).cache_hit
+    kill = gateway_only.enforce("u3", "c", DecisionAction.BLOCK, asset_sensitivity=3)
+    assert kill.executed_action is DecisionAction.REVOKE and kill.revoked_sessions == 2
+    assert not any(key[0] == "u3" for key in gateway_only.session_cache)
+    expired = MockDualLayerPEP(PEPMode.MODE2_DUAL_LAYER, default_ttl_sec=10)
+    expired.enforce("u", "a", DecisionAction.ALLOW, asset_sensitivity=3, now=0)
+    assert not expired.enforce("u", "a", DecisionAction.ALLOW, asset_sensitivity=3, now=11).cache_hit
+
+    # c2 -> c1 label upgrade: cached TTL entries die, in-flight sessions are revoked, and the
+    # next request is re-evaluated under the new label.
+    pep = MockDualLayerPEP(PEPMode.MODE2_DUAL_LAYER, default_ttl_sec=3600)
+    for user in ("u1", "u2", "u3"):
+        pep.enforce(user, "d4", DecisionAction.ALLOW, asset_sensitivity=2)
+    pep.enforce("u9", "other", DecisionAction.ALLOW, asset_sensitivity=2)
+    assert pep.invalidate_on_label_upgrade("d4", 1) == 3
+    assert all(key[1] != "d4" for key in pep.session_cache) and ("u9", "other") in pep.session_cache
+    assert pep.invalidation_log[-1] == {"asset_id": "d4", "new_sensitivity": 1, "revoked": 3}
+    again = pep.enforce("u1", "d4", DecisionAction.MASK, asset_sensitivity=1)
+    assert not again.cache_hit and again.executed_action is DecisionAction.MASK
+    assert pep.enforce("u1", "d4", DecisionAction.BLOCK, asset_sensitivity=1).executed_action is DecisionAction.REVOKE
+    assert pep.invalidate_on_label_upgrade("missing", 1) == 0
+
+
+def test_macro_graph_cache_tracks_label_upgrades() -> None:
+    from zt_engine.data.graph_builder import MacroHeterogeneousGraphCache
+
+    graph = MacroHeterogeneousGraphCache()
+    graph.update_from_events(
+        pd.DataFrame(
+            {
+                "subject_id": ["u1"] * 3 + ["u2"],
+                "host_id": ["h1", "h2", "h1", "h1"],
+                "asset_id": ["d1", "d1", "d2", "d1"],
+                "asset_sensitivity": [2, 2, 3, 2],
+                "subject_supervisor_id": ["u2", "u2", "u2", ""],
+            }
+        )
+    )
+    graph.set_host_owners({"h1": "u1", "h2": "u2"})
+    assert graph.is_own_host("u1", "h1") and graph.is_sup_host("u1", "h2") and not graph.is_own_host("u2", "h1")
+    assert graph.one_hop_profile("u1") == pytest.approx({"d1": 2 / 3, "d2": 1 / 3})
+    assert graph.one_hop_similarity("u1", "d1") == pytest.approx((2 / 3) / np.sqrt(5 / 9))
+    version = graph.asset_version["d1"]
+    assert graph.set_asset_sensitivity("d1", 1) == version + 1  # c2 -> c1 upgrade bumps the version
+    assert graph.set_asset_sensitivity("d1", 1) == version + 1  # a no-op keeps the version
+    assert graph.asset_sensitivity["d1"] == 1 and graph.snapshot()["assets"] == 2
+
+
+def test_low_fpr_metrics_are_exact_on_known_answers() -> None:
+    from zt_engine.eval.metrics import compute_industrial_false_block_rates, compute_low_fpr_metrics, operating_point_metrics
+
+    y = np.array([0] * 1000 + [1] * 10)
+    risk = np.concatenate([np.linspace(0.0, 0.5, 1000), np.linspace(0.6, 1.0, 10)])
+    metrics = compute_low_fpr_metrics(y, risk)
+    assert metrics["roc_auc"] == pytest.approx(1.0) and metrics["pr_auc"] == pytest.approx(1.0)
+    assert metrics["recall_at_fpr_0.001"] == pytest.approx(1.0)  # one negative per thousand may sit above
+    assert metrics["recall_at_fpr_0.01"] == pytest.approx(1.0)
+    tied = compute_low_fpr_metrics(np.array([0, 0, 1, 1]), np.array([1.0, 0.0, 1.0, 1.0]), fpr_targets=(0.5, 0.001))
+    assert tied["recall_at_fpr_0.5"] == pytest.approx(1.0) and tied["recall_at_fpr_0.001"] == pytest.approx(0.0)
+    assert np.isnan(compute_low_fpr_metrics(np.zeros(5, dtype=int), np.random.RandomState(0).rand(5))["roc_auc"])
+    point = operating_point_metrics(y, (risk >= 0.55).astype(float), 0.5)
+    assert point["recall"] == pytest.approx(1.0) and point["fpr"] == pytest.approx(0.0) and point["precision"] == pytest.approx(1.0)
+
+    frame = pd.DataFrame(
+        {
+            "subject_role_tier": ["ITAdmin", "ITAdmin", "Engineer", "Engineer", "ITAdmin"],
+            "action_canonical": ["Logon", "Logon", "File_Read", "File_Read", "Logon"],
+            "host_class": [3, 1, 1, 3, 4],
+            "eval_is_decoy_hit": [False, False, True, False, True],
+            "eval_is_malicious_event": [False, False, False, True, False],
+        }
+    )
+    rates = compute_industrial_false_block_rates(frame, np.array([True, False, True, True, False]))
+    # Cross-machine = any known relationship other than "own": rows 0 (host_class 3) and 4 (host_class 4).
+    assert rates["benign_itadmin_cross_host_logon"] == {"events": 2, "blocked": 1, "false_block_rate": 0.5}
+    assert rates["benign_decoy_file_hit"] == {"events": 2, "blocked": 1, "false_block_rate": 0.5}  # the attacker's hit is not "benign"
+    assert rates["benign_overall"] == {"events": 4, "blocked": 2, "false_block_rate": 0.5}

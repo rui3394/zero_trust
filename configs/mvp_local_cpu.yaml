@@ -28,14 +28,36 @@ split:
   unseen_user_ratio: 0.10
 
 models:
+  # `dedicated_owner_pc`: a non-admin user owning >= 60% of a PC's train logons makes it theirs.
+  dedicated_owner_threshold: 0.60
   m3_behavior:
     causal_only: true
     allow_cheat_words: false
     window_size: 50
     hidden_dim: 32
     epochs: 5
-    batch_size: 64
+    batch_size: 128
     lr: 0.001
+
+context:
+  # `full_train`: fit host ownership on the train-period rows of the full CERT stream
+  # (Jan-Oct 2010, ITAdmin and held-out users excluded) so hosts outside the 300-user
+  # subset still have an owner. `subset_train`: use the evaluated subset only.
+  owner_fit_scope: "full_train"
+
+hard_gates:
+  # A gate is kept only if its benign rate on the val split stays under this budget.
+  max_benign_val_rate: 0.0005
+
+calibration:
+  # Policy thresholds are chosen on the val split (seen users) only.
+  target_val_fpr: 0.01
+  step_up_fpr: 0.05
+  mask_fpr: 0.10
+
+zero_shot:
+  # Reported next to the CERT-threshold transfer: top-X share of the *unlabeled* target stream.
+  target_alert_budgets: [0.01, 0.05]
 
 outputs:
   dir: "outputs/mvp_local"

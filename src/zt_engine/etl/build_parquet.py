@@ -83,6 +83,8 @@ def _encode(df: pd.DataFrame, dataset_key: str, vocab: dict[str, Any]) -> pd.Dat
             out[col] = df[col]
     for col, dtype in CODE_DTYPES.items():
         out[col] = out[col].astype(dtype)
+    if "event_seq" in out:
+        out["event_seq"] = out["event_seq"].astype("int32")
     eval_cols = [c for c in out.columns if c.startswith("eval_")]
     lead = ["timestamp", "subject_id", "subject_role_tier", "subject_domain", "host_id", "is_own_host",
             "asset_id", "asset_sensitivity", "action_canonical", "exfil_channel_flag", "device_alert_level",
@@ -119,8 +121,12 @@ def load_canonical(parquet_path: str | Path, vocab_json: str | Path, *, dataset_
 def write_parquet(df: pd.DataFrame, path: str | Path) -> None:
     Path(path).parent.mkdir(parents=True, exist_ok=True)
     table = pa.Table.from_pandas(df, preserve_index=False)
+    # Integer codes are stored plain (sorted runs compress extremely well); the monotonic event
+    # sequence number is delta-encoded so it costs almost nothing.
+    encodings = {name: "DELTA_BINARY_PACKED" for name in ("event_seq", "timestamp") if name in table.column_names}
     pq.write_table(
-        table, path, compression="zstd", compression_level=ZSTD_LEVEL, use_dictionary=False, write_statistics=True
+        table, path, compression="zstd", compression_level=ZSTD_LEVEL, use_dictionary=False,
+        write_statistics=True, column_encoding=encodings,
     )
 
 
@@ -186,6 +192,8 @@ def build_all_parquets(config: dict[str, Any], *, base_dir: str | Path = ".") ->
     for col in ("subject_id", "host_id", "asset_id", "subject_domain", "subject_role_tier", "source_type"):
         cert[col] = cert[col].astype("category")
     cert = cert.sort_values(["subject_id", "timestamp"], kind="stable").reset_index(drop=True)
+    # Global event sequence number: lets the MVP subset address rows of the full stream.
+    cert["event_seq"] = np.arange(len(cert), dtype=np.int32)
     _add_cert_device_alert(cert)
 
     # Eval-only truth for `sup_pc`: an all-data owner table is allowed *as a label*, never as a feature.

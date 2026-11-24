@@ -9,7 +9,12 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from zt_engine.schema import ActionCanonical, AssetSensitivity, RoleTier
+from zt_engine.schema import (
+    FORBIDDEN_CHEAT_KEYWORDS,
+    ActionCanonical,
+    AssetSensitivity,
+    RoleTier,
+)
 
 _UID_RE = re.compile(r"\(uid=\d+\)")
 INTERNAL_MAIL_DOMAIN = "dtaa.com"
@@ -65,6 +70,15 @@ def map_role_tier_spedia(user: str) -> str:
 
 def _site_domain(url: str) -> str:
     return url.split("/")[2].split(":")[0].lower() if url.count("/") >= 2 else "na"
+
+
+REDACTED_CHEAT_ASSET = "redacted:cheat_token"
+
+
+def _scrub_cheat_tokens(label: str) -> str:
+    """Collapse any asset label that carries a forbidden dataset-specific keyword."""
+    low = str(label).lower()
+    return REDACTED_CHEAT_ASSET if any(keyword in low for keyword in FORBIDDEN_CHEAT_KEYWORDS) else str(label)
 
 
 def _mail_domain(recipients: str) -> str:
@@ -144,6 +158,9 @@ def transform_spedia_to_canonical(spedia_csv: str | Path) -> tuple[pd.DataFrame,
     asset[activity.eq("command")] = "cmd:" + command[activity.eq("command")].str.lower()
     asset[activity.eq("device")] = "device_mount"
     asset[activity.eq("session")] = "auth_session"
+    # Dataset-specific answer tokens (the CERT scenario keywords) must not survive anywhere in
+    # the canonical layer, not even as a visited-site name: they collapse into one neutral cluster.
+    asset = np.array([_scrub_cheat_tokens(label) for label in asset], dtype=object)
     out["asset_id"] = asset
     out["action_canonical"] = action.map(_ACTION_MAP)
 
