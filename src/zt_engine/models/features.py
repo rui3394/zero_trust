@@ -184,3 +184,32 @@ def build_windows(df: pd.DataFrame, *, window_size: int = 50) -> EventWindows:
     starts = np.flatnonzero(within % window_size == 0)
     offsets = np.r_[starts, len(order)].astype(np.int64)
     return EventWindows(order=order, offsets=offsets, subject_keys=sorted_user[starts])
+
+
+class WindowedHistory:
+    """Serving-side view of the batch windows: the earlier events of an event's own M3 window.
+
+    A single request is scored against exactly the history the batch evaluation used, so the
+    decision taken online is identical to the one measured offline (same window, same position,
+    same confidence). The history only ever contains events *before* the request.
+    """
+
+    def __init__(self, df: pd.DataFrame, *, window_size: int = 50) -> None:
+        self.frame = df
+        self.window_size = window_size
+        windows = build_windows(df, window_size=window_size)
+        position = windows.position_of_event()  # 0-based index of the event inside its window
+        self._position = position
+        # Index of each event inside the chronological `order` array (window start + position).
+        self._order_index = windows.offsets[windows.window_of_event()] + position
+        self._labels = df.index.to_numpy()[windows.order]
+
+    def past_labels(self, label) -> np.ndarray:
+        """Row labels of the earlier events in the window that ends at the row labelled `label`."""
+        row = int(self.frame.index.get_loc(label))
+        end = int(self._order_index[row])
+        return self._labels[end - int(self._position[row]) : end]
+
+    def history(self, label) -> pd.DataFrame:
+        labels = self.past_labels(label)
+        return self.frame.loc[labels] if len(labels) else pd.DataFrame()

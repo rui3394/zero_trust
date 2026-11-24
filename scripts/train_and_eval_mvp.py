@@ -1,0 +1,38 @@
+"""CLI entrypoint for training and evaluating the 5-model T01 MVP on local CPU or Colab T4."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(ROOT / "src"))
+
+from zt_engine.pipeline import load_config, run_mvp  # noqa: E402
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Train and evaluate T01 five-dimension MVP.")
+    parser.add_argument(
+        "--config",
+        type=Path,
+        default=Path("configs/mvp_local_cpu.yaml"),
+        help="Path to YAML configuration file (paths inside are relative to --base-dir).",
+    )
+    parser.add_argument("--base-dir", type=Path, default=ROOT, help="Project root the config paths resolve against.")
+    return parser.parse_args()
+
+
+def main() -> None:
+    args = parse_args()
+    config = load_config(args.config)
+    print(f"[train_and_eval_mvp] Config: {args.config} | device: {config['project'].get('device', 'auto')}")
+    results = run_mvp(args.config, base_dir=args.base_dir)
+    print(json.dumps({k: v for k, v in results.items() if k not in ("m3_feature_columns", "fusion_input_columns")}, ensure_ascii=False, indent=2, default=str))
+
+
+if __name__ == "__main__":
+    main()

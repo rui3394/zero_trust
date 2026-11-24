@@ -320,17 +320,23 @@ class TrustPipeline:
 
     # ------------------------------------------------------------------ persistence
     def save(self, path: str | Path) -> None:
-        """Persist fitted models and thresholds (the bulky scored-frame cache is not saved)."""
+        """Persist fitted models and thresholds (the bulky event frames are not saved)."""
         Path(path).parent.mkdir(parents=True, exist_ok=True)
         cache, self._ctx_scored = self._ctx_scored, None
+        m3 = self.models["m3_behavior"]
+        fitted_frame, m3._fitted_frame = m3._fitted_frame, None
+        fitted_cache, m3._fitted_cache = m3._fitted_cache, None
         try:
             torch.save(self, Path(path))
         finally:
-            self._ctx_scored = cache
+            self._ctx_scored, m3._fitted_frame, m3._fitted_cache = cache, fitted_frame, fitted_cache
 
     @classmethod
     def load(cls, path: str | Path) -> TrustPipeline:
-        return torch.load(Path(path), weights_only=False)
+        pipe = torch.load(Path(path), weights_only=False)
+        pipe._ctx_scored = None
+        pipe.models["m3_behavior"]._fitted_cache = None
+        return pipe
 
 
 def evaluate_split(scored: pd.DataFrame, thresholds: dict[str, float]) -> dict[str, Any]:
@@ -528,8 +534,10 @@ def measure_latency(pipe: TrustPipeline, prepared: PreparedData, *, n_samples: i
     """Per-request latency of the full path (5 models + gates + fusion + policy + PEP) in ms."""
     from zt_engine.engine.mock_pep import MockDualLayerPEP, PEPMode
 
+    from zt_engine.models.features import WindowedHistory
+
     ctx = prepared.ctx
-    history_of = {str(u): ctx.loc[np.asarray(idx)] for u, idx in ctx.groupby("subject_id", observed=True).groups.items()}
+    windowed = WindowedHistory(ctx, window_size=pipe.models["m3_behavior"].window_size)
     pep = MockDualLayerPEP(PEPMode.MODE2_DUAL_LAYER)
     candidates = np.asarray(prepared.splits.test.index)
     rng = np.random.RandomState(seed)
@@ -538,8 +546,7 @@ def measure_latency(pipe: TrustPipeline, prepared: PreparedData, *, n_samples: i
     for i, idx in enumerate(sample):
         row = ctx.loc[[idx]]
         subject = str(row["subject_id"].iloc[0])
-        past = history_of.get(subject)
-        history = past[past["timestamp"] < row["timestamp"].iloc[0]].sort_values("timestamp").tail(pipe.models["m3_behavior"].window_size - 1)
+        history = windowed.history(idx)  # the same window the batch evaluation used
         started = time.perf_counter()
         verdict = pipe.evaluate_event(row, history)
         pep.enforce(
@@ -551,7 +558,7 @@ def measure_latency(pipe: TrustPipeline, prepared: PreparedData, *, n_samples: i
         "single_request_p50_ms": float(np.percentile(ms, 50)),
         "single_request_p95_ms": float(np.percentile(ms, 95)),
         "single_request_samples": int(len(ms)),
-        "note": "Single-request path recomputes the trailing M3 window each call (an upper bound on incremental cost).",
+        "note": "Single-request path over the same M3 window the batch evaluation used (5 models + gates + fusion + policy + PEP).",
     }
 
 
@@ -597,7 +604,11 @@ def run_mvp(config_path: str | Path, *, base_dir: str | Path = ".") -> dict[str,
 
     out_dir = base / out_cfg["dir"]
     out_dir.mkdir(parents=True, exist_ok=True)
-    pipe.save(base / out_cfg["checkpoints_dir"] / "trust_pipeline.pt")
+    ckpt_dir = base / out_cfg["checkpoints_dir"]
+    pipe.save(ckpt_dir / "trust_pipeline.pt")
+    # Replay inputs for `scripts/run_mvp_demo.py` (context-injected frames, no model state).
+    prepared.ctx.to_parquet(ckpt_dir / "replay_context.parquet", compression="zstd")
+    spedia_scored.to_parquet(ckpt_dir / "replay_spedia_scored.parquet", compression="zstd")
     (out_dir / "mvp_metrics.json").write_text(json.dumps(to_jsonable(results), ensure_ascii=False, indent=2), encoding="utf-8")
     (out_dir / "mvp_summary.md").write_text(render_summary_md(results), encoding="utf-8")
     return results
