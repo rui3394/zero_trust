@@ -1,0 +1,42 @@
+# Local Windows CPU MVP Configuration (300 CERT r5.2 users + Full SPEDIA)
+project:
+  name: "zt-engine-mvp-local"
+  device: "cpu"
+  seed: 42
+
+raw_data:
+  cert_r52_dir: "datasets/cert_r5.2"
+  spedia_csv: "datasets/spedia/logs_SPEDIA.csv"
+
+processed_data:
+  cert_parquet: "data/processed/cert_r52_mvp300.parquet"
+  cert_full_parquet: "data/processed/cert_r52_canonical.parquet"
+  spedia_parquet: "data/processed/spedia_canonical.parquet"
+  vocab_maps_json: "data/processed/vocab_and_maps.json"
+  etl_audit_json: "data/processed/etl_audit_report.json"
+
+mvp_sampling:
+  total_users: 300
+  include_all_insiders: true
+  benign_users: 201
+  preserve_supervisors: true
+
+split:
+  train: ["2010-01-01", "2010-10-31"]
+  val: ["2010-11-01", "2010-12-31"]
+  test: ["2011-01-01", "2011-05-31"]
+  unseen_user_ratio: 0.10
+
+models:
+  m3_behavior:
+    causal_only: true
+    allow_cheat_words: false
+    window_size: 50
+    hidden_dim: 32
+    epochs: 5
+    batch_size: 64
+    lr: 0.001
+
+outputs:
+  dir: "outputs/mvp_local"
+  checkpoints_dir: "checkpoints/mvp_local"

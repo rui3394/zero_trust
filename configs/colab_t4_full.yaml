@@ -1,0 +1,47 @@
+# Google Colab T4 GPU Full-Scale Configuration (Full 2,000 CERT r5.2 users + Full SPEDIA)
+# Tip: Mount Google Drive in Colab (e.g. /content/drive/MyDrive/zero_trust/)
+# and symlink or override paths below so Parquet inputs & checkpoints persist across sessions.
+project:
+  name: "zt-engine-colab-t4-full"
+  device: "auto" # Resolves to CUDA on Colab T4, falls back to CPU when unavailable
+  seed: 42
+
+raw_data:
+  cert_r52_dir: "datasets/cert_r5.2"
+  spedia_csv: "datasets/spedia/logs_SPEDIA.csv"
+
+processed_data:
+  # Google Drive placeholder example: "/content/drive/MyDrive/zero_trust/data/processed/cert_r52_canonical.parquet"
+  cert_parquet: "data/processed/cert_r52_canonical.parquet"
+  # Google Drive placeholder example: "/content/drive/MyDrive/zero_trust/data/processed/spedia_canonical.parquet"
+  spedia_parquet: "data/processed/spedia_canonical.parquet"
+  vocab_maps_json: "data/processed/vocab_and_maps.json"
+  etl_audit_json: "data/processed/etl_audit_report.json"
+
+mvp_sampling:
+  total_users: 2000
+  include_all_insiders: true
+  benign_users: 1901
+  preserve_supervisors: true
+
+split:
+  train: ["2010-01-01", "2010-10-31"]
+  val: ["2010-11-01", "2010-12-31"]
+  test: ["2011-01-01", "2011-05-31"]
+  unseen_user_ratio: 0.10
+
+models:
+  m3_behavior:
+    causal_only: true
+    allow_cheat_words: false
+    window_size: 50
+    hidden_dim: 32
+    epochs: 20
+    batch_size: 256
+    lr: 0.001
+
+outputs:
+  # Google Drive placeholder example: "/content/drive/MyDrive/zero_trust/outputs/colab_t4_full"
+  dir: "outputs/colab_t4_full"
+  # Google Drive placeholder example: "/content/drive/MyDrive/zero_trust/checkpoints/colab_t4_full"
+  checkpoints_dir: "checkpoints/colab_t4_full"

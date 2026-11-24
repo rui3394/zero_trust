@@ -1,0 +1,14 @@
+# Portable dependencies for both local Windows CPU (Python 3.10) and Google Colab T4 GPU.
+# Note: torch is intentionally NOT pinned to a "+cpu" build so Colab resolves its CUDA wheels.
+#       For a CPU-only machine install it first with:
+#       pip install torch==2.8.0+cpu --index-url https://download.pytorch.org/whl/cpu
+# numpy<2 is required: newer wheels break pandas 1.5.x / scikit-learn 1.2.x binaries.
+numpy>=1.22,<2.0
+pandas>=1.5,<2.3
+scikit-learn>=1.2,<1.6
+pyarrow>=14.0,<18.0
+torch>=2.0
+pyyaml>=6.0
+tqdm>=4.65
+matplotlib>=3.7
+pytest>=7.4
