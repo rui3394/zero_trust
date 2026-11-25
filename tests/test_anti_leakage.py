@@ -818,6 +818,115 @@ def test_ablation_tables_run_on_a_scored_frame() -> None:
     assert table_c["without_m2"]["any_independent_label"]["roc_auc"] > 0.9  # M5 carries the signal, M2 is gone
 
 
+def test_banded_graph_equals_the_dense_causal_reference() -> None:
+    """The O(L * window) graph aggregation is the dense lower-triangular adjacency, not an approximation."""
+    import torch
+
+    from zt_engine.models.m3_behavior import CausalDualGCNGRU
+
+    torch.manual_seed(0)
+    net = CausalDualGCNGRU(n_domains=4, n_assets=6, n_actions=5, hidden_dim=12, gcn_dim=8).eval()
+    b, length = 3, 40
+    x = torch.randn(b, length, 12)
+    host = torch.randint(0, 3, (b, length))
+    asset = torch.randint(0, 4, (b, length))
+    valid = torch.ones(b, length)
+    valid[0, 30:] = 0.0  # a padded tail must never leak into a real row
+    host = host.masked_fill(valid == 0, -1)
+    with torch.no_grad():
+        fast = net.node_features(x, host, asset, valid)
+        reference = net._node_features_dense(x, host, asset, valid)
+    # Only real rows are defined: a fully padded row has no neighbours at all.
+    real = valid > 0.5
+    assert torch.allclose(fast[real], reference[real], atol=1e-5), float((fast - reference)[real].abs().max())
+    assert torch.isfinite(fast).all()
+    # Causality of the banded form on its own: a change at step t leaves every step <= t untouched.
+    x2 = x.clone()
+    x2[:, 20:] = torch.randn_like(x2[:, 20:])
+    host2, asset2 = host.clone(), asset.clone()
+    host2[:, 25:] = torch.randint(0, 3, (b, length - 25))
+    with torch.no_grad():
+        changed = net.node_features(x2, host2, asset2, valid)
+    assert torch.allclose(changed[:, :20], fast[:, :20], atol=1e-6)
+    assert not torch.allclose(changed[:, 21:], fast[:, 21:])
+
+
+def test_online_single_request_path_matches_the_batch_path() -> None:
+    """The fast path (no pandas, incremental M3 state) reproduces the batch scores and decisions."""
+    import zt_engine.pipeline as pipeline_module
+    from zt_engine.online import MODEL_NAMES, OnlineScorer
+    from zt_engine.pipeline import online_consistency
+
+    frame = _pipeline_ready(_tiny_org_frame())
+    rng = np.random.RandomState(0)
+    prepared = pipeline_module.prepare_cert(frame, _small_config())
+    pipe = pipeline_module.TrustPipeline(_small_config()).fit(prepared)
+    scored = pipe.score(prepared.ctx.reset_index(drop=True), reuse_ctx=True)  # batch, row labels 0..n-1
+    ctx = prepared.ctx.reset_index(drop=True).sort_values("timestamp", kind="stable")  # chronological, labels kept
+    fresh = OnlineScorer(pipe)
+    online = {label: fresh.submit(row) for label, row in ctx.iterrows()}
+    report = online_consistency(online, scored)
+    for name in (*MODEL_NAMES, "fused"):
+        assert report[f"max_abs_diff_{name}"] < 1e-5, report
+    assert report["decision_mismatches"] == 0
+    # ... and the incremental state is causal: a fresh scorer fed only the past gives the same answer.
+    first = ctx.iloc[15]
+    subject = str(first["subject_id"])
+    past = ctx[(ctx["subject_id"].astype(str) == subject) & (ctx["timestamp"] < first["timestamp"])]
+    scorer = OnlineScorer(pipe)
+    scorer.replay(past)
+    live = scorer.submit(first)
+    assert abs(live["fused"].trust_score - float(scored.loc[first.name, "trust_fused"])) < 1e-5
+
+
+def test_hard_gate_row_function_matches_the_vectorized_rules() -> None:
+    import random
+
+    from zt_engine.engine.gates import ALL_HARD_GATES, compute_hard_gates, hard_gate_for_row
+    from zt_engine.models.base import FrameScores
+
+    rng = random.Random(0)
+    n = 300
+    frame = pd.DataFrame(
+        {
+            "subject_role_tier": [rng.choice(["Engineer", "ITAdmin", "LineWorker"]) for _ in range(n)],
+            "action_canonical": [rng.choice(["File_Read", "File_Write", "Logon", "Device_Event"]) for _ in range(n)],
+            "host_class": [rng.choice([0, 1, 2, 3, 4]) for _ in range(n)],
+            "is_off_hours": [rng.random() < 0.5 for _ in range(n)],
+            "is_sup_host": [rng.random() < 0.3 for _ in range(n)],
+            "asset_sensitivity": [rng.choice([1, 2, 3]) for _ in range(n)],
+        }
+    )
+    gates = {name: np.array([rng.random() < 0.1 for _ in range(n)]) for name in ("m1_identity", "m2_device")}
+    scores = {
+        name: FrameScores(np.ones(n), np.ones(n), gates.get(name, np.zeros(n, dtype=bool)), [[] for _ in range(n)])
+        for name in MODELS
+    }
+    vector = compute_hard_gates(frame, scores, enabled=ALL_HARD_GATES).reason
+    for enabled in (ALL_HARD_GATES, ("GATE_FOREIGN_DEDICATED_HOST_DATA_ACCESS",), ()):
+        rows = [hard_gate_for_row(frame.iloc[i].to_dict(), {k: bool(v[i]) for k, v in gates.items()}, enabled=enabled) for i in range(n)]
+        expected = compute_hard_gates(frame, scores, enabled=enabled).reason
+        assert rows == list(expected)
+
+
+def test_fast_isolation_forest_scorer_equals_sklearn() -> None:
+    """The vectorized forest walk is `IsolationForest.score_samples` to floating-point precision."""
+    from sklearn.ensemble import IsolationForest
+
+    from zt_engine.models.m5_context import ContextTrustModel
+
+    rng = np.random.RandomState(0)
+    x = rng.rand(3000, 8).astype(np.float32)
+    x[:, 2] = rng.rand(3000) < 0.3
+    x[:50] = 0.0  # ties on thresholds must be resolved exactly like sklearn does
+    forest = IsolationForest(n_estimators=100, random_state=42, n_jobs=1).fit(x)
+    model = ContextTrustModel()
+    model.isolation_forest = forest
+    model._pack_forest()
+    assert np.abs(model.forest_scores(x) - forest.score_samples(x)).max() < 1e-12
+    assert np.abs(model.forest_scores(x[:1]) - forest.score_samples(x[:1])).max() < 1e-12  # the single-request case
+
+
 def test_policy_thresholds_are_quantiles_of_benign_scores() -> None:
     from zt_engine.engine.policy_sazt import SAZTPolicyEngine
     from zt_engine.eval.metrics import calibrate_threshold

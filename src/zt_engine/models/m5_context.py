@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Mapping
 
 import numpy as np
 import pandas as pd
@@ -39,8 +39,6 @@ ADMIN = RoleTier.IT_ADMIN.value
 class ContextTrustModel(BaseTrustModel):
     """Evaluates per-role shift temporal entropy, own/supervisor PC deviation, and IsolationForest."""
 
-    model_name: str = "m5_context"
-
     def __init__(self, *, seed: int = 42) -> None:
         self.seed = seed
         self.hour_prob: dict[str, np.ndarray] = {}
@@ -49,13 +47,22 @@ class ContextTrustModel(BaseTrustModel):
         self.global_median_surprise = 1.0
         self.isolation_forest: IsolationForest | None = None
         self.if_q01 = -np.inf
+        self._left = None
         self.if_q001 = -np.inf
 
+    model_name: str = "m5_context"
+    STRING_COLUMNS = ("subject_role_tier",)
+    INT_COLUMNS = ("hour_of_day", "host_class")
+    BOOL_COLUMNS = ("is_weekend", "is_sup_host", "is_off_hours", "cross_domain_flag")
+    FLOAT_COLUMNS = ("recent_cross_host_count", "log_time_gap")
+    MISSING = {"host_class": 0, "hour_of_day": 12, "is_sup_host": False, "is_off_hours": False, "cross_domain_flag": False,
+               "recent_cross_host_count": 0.0, "log_time_gap": 0.0, "is_weekend": False}
+
     @staticmethod
-    def _matrix(df: pd.DataFrame) -> np.ndarray:
+    def _matrix(c: Mapping[str, np.ndarray]) -> np.ndarray:
         cols = []
         for col in CONTEXT_COLUMNS:
-            values = df[col].to_numpy(dtype=np.float64) if col in df else np.zeros(len(df))
+            values = np.asarray(c[col], dtype=np.float64)
             if col == "hour_of_day":
                 values = values / 23.0
             elif col == "recent_cross_host_count":
@@ -79,17 +86,61 @@ class ContextTrustModel(BaseTrustModel):
             self.hour_prob[tier], self.median_surprise[tier] = profile(role == tier)
 
         rows = normal if len(normal) <= IF_MAX_SAMPLES else normal.sample(IF_MAX_SAMPLES, random_state=self.seed)
-        self.isolation_forest = IsolationForest(n_estimators=IF_TREES, random_state=self.seed, n_jobs=1).fit(self._matrix(rows))
-        train_scores = self.isolation_forest.score_samples(self._matrix(rows))
+        self.isolation_forest = IsolationForest(n_estimators=IF_TREES, random_state=self.seed, n_jobs=1).fit(self._matrix(self.columns_of(rows)))
+        self._pack_forest()
+        train_scores = self.forest_scores(self._matrix(self.columns_of(rows)))
         self.if_q01 = float(np.quantile(train_scores, 0.01))
         self.if_q001 = float(np.quantile(train_scores, 0.001))
         return self
 
-    def score_frame(self, df: pd.DataFrame, context: dict[str, Any] | None = None) -> FrameScores:
-        role = df["subject_role_tier"].astype(str).to_numpy()
-        hour = df["hour_of_day"].to_numpy(dtype=int)
-        weekend = df["is_weekend"].to_numpy(dtype=bool).astype(int)
-        surprise = np.empty(len(df))
+    def _pack_forest(self) -> None:
+        """Flatten every tree of the fitted forest into offset arrays (kept for the fast scorer)."""
+        from sklearn.ensemble._iforest import _average_path_length
+
+        self._c = _average_path_length
+        blocks = [t.tree_ for t in self.isolation_forest.estimators_]
+        # child ids are local to each tree: shift them by the tree's offset in the flat arrays
+        offsets = np.concatenate([[0], np.cumsum([b.node_count for b in blocks])[:-1]]).astype(np.int64)
+        shift = np.concatenate([np.full(b.node_count, o) for b, o in zip(blocks, offsets)])
+        self._left = np.concatenate([b.children_left for b in blocks])
+        self._right = np.concatenate([b.children_right for b in blocks])
+        self._left = np.where(self._left < 0, self._left, self._left + shift)
+        self._right = np.where(self._right < 0, self._right, self._right + shift)
+        self._feature = np.concatenate([b.feature for b in blocks])
+        self._threshold = np.concatenate([b.threshold for b in blocks])
+        self._threshold32 = self._threshold.astype(np.float32)
+        self._leaf_samples = np.concatenate([b.n_node_samples for b in blocks])
+        self._offsets = offsets
+        self._n_trees = len(blocks)
+        self._max_samples = float(self.isolation_forest.max_samples_)
+
+    def forest_scores(self, x: np.ndarray) -> np.ndarray:
+        """`IsolationForest.score_samples` without its per-call overhead (identical formula).
+
+        All trees are walked at once, one vectorized step per tree level, which matters for the
+        single-request path where sklearn's own call costs tens of milliseconds.
+        """
+        x = np.asarray(x, dtype=np.float32)  # the tree compares in float32, exactly like sklearn
+        depths = np.zeros(len(x))
+        for row in range(len(x)):
+            node = self._offsets.copy()
+            steps = np.zeros(self._n_trees, dtype=np.int64)
+            pending = np.ones(self._n_trees, dtype=bool)
+            while pending.any():
+                idx = np.flatnonzero(pending)
+                current = node[idx]
+                goes_left = x[row, self._feature[current]] <= self._threshold32[current]
+                node[idx] = np.where(goes_left, self._left[current], self._right[current])
+                steps[idx] += 1
+                pending[idx] = self._left[node[idx]] != -1
+            # path nodes = decision steps + the leaf; sklearn adds c(n_leaf) - 1 as well
+            depths[row] = (steps + 1 + self._c(self._leaf_samples[node]) - 1.0).sum()
+        return -(2.0 ** (-depths / (self._n_trees * self._c([self._max_samples])[0])))
+
+    def score_columns(self, c: Mapping[str, np.ndarray]) -> FrameScores:
+        role, host_class, sup_host = c["subject_role_tier"], c["host_class"], c["is_sup_host"]
+        hour, weekend = c["hour_of_day"], c["is_weekend"].astype(int)
+        surprise = np.empty(len(role))
         for tier in set(role):
             mask = role == tier
             prob, median = (
@@ -99,8 +150,6 @@ class ContextTrustModel(BaseTrustModel):
         # A normal hour scores ~1; an hour 4x rarer than the role's median saturates the penalty.
         time_risk = np.clip((surprise - 1.5) / 2.5, 0.0, 1.0)
 
-        host_class = df["host_class"].fillna(0).to_numpy(dtype=int)
-        sup_host = df["is_sup_host"].to_numpy(dtype=bool)
         admin = role == ADMIN
         stranger = (host_class == 3) & ~admin
         admin_stranger = (host_class == 3) & admin
@@ -113,13 +162,13 @@ class ContextTrustModel(BaseTrustModel):
         )
         host_risk = np.clip(host_risk, 0.0, 0.9)
 
-        forest_scores = self.isolation_forest.score_samples(self._matrix(df))
+        forest_scores = self.forest_scores(self._matrix(c))
         if_risk = np.where(forest_scores < self.if_q001, IF_PENALTY_01PCT, np.where(forest_scores < self.if_q01, IF_PENALTY_1PCT, 0.0))
 
         trust = (1.0 - TIME_PENALTY * time_risk) * (1.0 - host_risk) * (1.0 - if_risk)
         confidence = np.where(host_class == 0, UNKNOWN_HOST_CONFIDENCE, 0.9)
         scores = FrameScores(
-            trust=trust, confidence=confidence, hard_gate=np.zeros(len(df), dtype=bool), reasons=[[] for _ in range(len(df))],
+            trust=trust, confidence=confidence, hard_gate=np.zeros(len(role), dtype=bool), reasons=[[] for _ in range(len(role))],
             extras={"hour_surprise_ratio": surprise, "isolation_score": forest_scores},
         )
         scores.add_reason(time_risk > 0, "m5_off_shift_hour_for_role")

@@ -35,8 +35,9 @@ models:
     allow_cheat_words: false
     window_size: 50
     hidden_dim: 32
-    epochs: 5
-    batch_size: 128
+    epochs: 8
+    batch_size: 96
+    steps_per_epoch: 75
     lr: 0.001
 
 context:
@@ -44,6 +45,12 @@ context:
   # (Jan-Oct 2010, ITAdmin and held-out users excluded) so hosts outside the 300-user
   # subset still have an owner. `subset_train`: use the evaluated subset only.
   owner_fit_scope: "full_train"
+
+fusion:
+  # Validation-calibrated tail fusion. Each model's risk is mapped onto the tail of its benign
+  # validation distribution (nothing below the top `tail_mass` counts); the product law and the
+  # non-negative log-odds law are both fitted on val and the better one at FPR 1% is kept.
+  tail_mass: 0.01
 
 training:
   # true  = Clean-Baseline: answer-keyed 2010 malicious events are purged from every fit

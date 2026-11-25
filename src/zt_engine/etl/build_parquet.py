@@ -46,7 +46,6 @@ CODE_DTYPES: dict[str, str] = {
     "asset_sensitivity": "int8",
 }
 SPEDIA_DOMAINS: tuple[str, ...] = (UNLABELED_DOMAIN, *sorted(_PARTITION_DOMAIN.values()))
-USB_MOUNT_ALERT = 0.4
 USB_EXE_WRITE_ALERT = 0.9
 ZSTD_LEVEL = 12
 
@@ -140,7 +139,10 @@ def _add_cert_device_alert(df: pd.DataFrame) -> None:
         & df["asset_id"].astype(str).str.endswith("|exe")
     ).to_numpy()
     df["usb_mounted"] = mounted.gt(0.5).to_numpy()
-    df["device_alert_level"] = np.where(exe_write & mounted.gt(0.5).to_numpy(), USB_EXE_WRITE_ALERT, USB_MOUNT_ALERT * mounted).astype("float32")
+    df["removable_exe_write"] = exe_write & mounted.gt(0.5).to_numpy()
+    # A routine mount is NOT an alert: the alert channel only carries the executable write.
+    # Whether a mount is unusual is decided by M2 against its per-user baseline.
+    df["device_alert_level"] = np.where(df["removable_exe_write"], USB_EXE_WRITE_ALERT, 0.0).astype("float32")
 
 
 def _null_rates(df: pd.DataFrame) -> dict[str, float]:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import Any, Mapping
 
 import numpy as np
 import pandas as pd
@@ -89,3 +90,34 @@ def compute_hard_gates(
     apply(GATE_ADMIN_C1_EXPORT, admin & (df["asset_sensitivity"].to_numpy() == 1) & write_or_mount & off_hours)
     apply(GATE_ADMIN_SUP_HOST, admin & sup_host & write_or_mount & off_hours)
     return HardGateReport(mask=reason != NO_GATE, reason=reason, enabled=list(enabled))
+
+
+def hard_gate_for_row(event: Mapping[str, Any], model_gates: Mapping[str, bool], *, enabled: tuple[str, ...] | list[str] = ALL_HARD_GATES) -> str:
+    """`compute_hard_gates` for one request given as a plain mapping (online fast path).
+
+    Same rules, same order, same precedence as the vectorized function; `test_anti_leakage`
+    asserts the two agree row by row.
+    """
+    enabled = tuple(enabled)
+
+    def text(key: str) -> str:
+        return str(event.get(key, "") or "")
+
+    role, action = text("subject_role_tier"), text("action_canonical")
+    admin = role == ADMIN
+    host_class = int(event.get("host_class", 0) or 0)
+    off_hours = bool(event.get("is_off_hours", False))
+    data_action = action in DATA_ACTIONS
+    write_or_mount = action in WRITE_OR_MOUNT
+    reason = NO_GATE
+    if GATE_DEPARTED in enabled and model_gates.get("m1_identity", False):
+        reason = GATE_DEPARTED
+    if GATE_CRITICAL_DEVICE in enabled and model_gates.get("m2_device", False):
+        reason = GATE_CRITICAL_DEVICE
+    if GATE_FOREIGN_HOST in enabled and not admin and host_class == 3 and data_action:
+        reason = GATE_FOREIGN_HOST
+    if GATE_ADMIN_C1_EXPORT in enabled and admin and int(event.get("asset_sensitivity", 0) or 0) == 1 and write_or_mount and off_hours:
+        reason = GATE_ADMIN_C1_EXPORT
+    if GATE_ADMIN_SUP_HOST in enabled and admin and bool(event.get("is_sup_host", False)) and write_or_mount and off_hours:
+        reason = GATE_ADMIN_SUP_HOST
+    return reason

@@ -39,14 +39,21 @@ models:
     allow_cheat_words: false
     window_size: 50
     hidden_dim: 32
-    epochs: 20
+    epochs: 8
     batch_size: 256
+    steps_per_epoch: 150
     lr: 0.001
 
 context:
   # `full_train`: fit host ownership on the train-period rows of the full CERT stream
   # (Jan-Oct 2010, ITAdmin and held-out users excluded). `subset_train`: evaluated subset only.
   owner_fit_scope: "full_train"
+
+fusion:
+  # Validation-calibrated tail fusion. Each model's risk is mapped onto the tail of its benign
+  # validation distribution (nothing below the top `tail_mass` counts); the product law and the
+  # non-negative log-odds law are both fitted on val and the better one at FPR 1% is kept.
+  tail_mass: 0.01
 
 training:
   # true  = Clean-Baseline: answer-keyed 2010 malicious events are purged from every fit

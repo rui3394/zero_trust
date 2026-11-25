@@ -391,8 +391,11 @@ def _finalize_context(df: pd.DataFrame) -> pd.DataFrame:
     ctx["recent_cross_host_count"] = _causal_recent_cross_host_count(
         df, (df["action_canonical"].astype(str) == "Logon").to_numpy() & not_own_known
     )
-    df = df.drop(columns=["is_own_host"], errors="ignore")
+    # Never end up with two columns of the same name (the caller may pass an already injected frame).
+    stale = [c for c in CONTEXT_OUTPUT_COLUMNS if c != "cross_domain_flag" and c in df.columns]
+    df = df.drop(columns=stale, errors="ignore")
     out = pd.concat([df, ctx], axis=1)
+    assert out.columns.is_unique
     out["is_own_host"] = pd.array(own, dtype="boolean")
     # Where the train-only host-domain table has an entry it replaces the ETL a-priori
     # placeholder; otherwise the causal value already stored on the row is kept.

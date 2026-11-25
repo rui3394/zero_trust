@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Mapping
 
 import numpy as np
 import pandas as pd
@@ -39,8 +39,6 @@ def _context_key(df: pd.DataFrame) -> pd.Series:
 class PermissionMatchModel(BaseTrustModel):
     """Evaluates subject role vs classified asset tier (`c1..c3`) and 1-hop graph context."""
 
-    model_name: str = "m4_permission"
-
     def __init__(self) -> None:
         self.role_context_counts: dict[str, int] = {}
         self.role_totals: dict[str, int] = {}
@@ -72,11 +70,15 @@ class PermissionMatchModel(BaseTrustModel):
         count = np.array([self.role_context_counts.get(f"{r}|{c}", 0) for r, c in zip(role, ctx)], dtype=np.float64)
         return (count + ALPHA) / (total + ALPHA * self.n_contexts)
 
-    def score_frame(self, df: pd.DataFrame, context: dict[str, Any] | None = None) -> FrameScores:
-        role = df["subject_role_tier"].astype(str).to_numpy()
-        ctx = _context_key(df).to_numpy()
-        user = df["subject_id"].astype(str).to_numpy()
-        action = df["action_canonical"].astype(str).to_numpy()
+    model_name: str = "m4_permission"
+    STRING_COLUMNS = ("subject_role_tier", "action_canonical", "subject_id")
+    INT_COLUMNS = ("asset_sensitivity",)
+    BOOL_COLUMNS = ("exfil_channel_flag", "cross_domain_flag")
+    MISSING = {"asset_sensitivity": 3, "exfil_channel_flag": False, "cross_domain_flag": False}
+
+    def score_columns(self, c: Mapping[str, np.ndarray]) -> FrameScores:
+        role, action, user = c["subject_role_tier"], c["action_canonical"], c["subject_id"]
+        ctx = np.array([f"{r}|{a}|{s}|{e}" for r, a, s, e in zip(role, action, c["asset_sensitivity"], c["exfil_channel_flag"])], dtype=object)
         seen_role = np.array([r in self.role_totals for r in role])
         seen_action = np.array([a in self.actions_by_role.get(r, set()) for r, a in zip(role, action)])
         p_role = self._role_affinity(role, ctx)
@@ -85,7 +87,7 @@ class PermissionMatchModel(BaseTrustModel):
         # 1-hop context similarity: share of this context in the user's own train history,
         # shrunk toward the role prior for users with little (or no) training evidence.
         n_user = np.array([self.user_totals.get(u, 0) for u in user], dtype=np.float64)
-        c_user = np.array([self.user_context_counts.get((u, c), 0) for u, c in zip(user, ctx)], dtype=np.float64)
+        c_user = np.array([self.user_context_counts.get((u, k), 0) for u, k in zip(user, ctx)], dtype=np.float64)
         lam = n_user / (n_user + USER_PRIOR_STRENGTH)
         similarity = lam * (c_user / np.maximum(n_user, 1.0)) + (1.0 - lam) * p_role
         trust_hop = np.clip(similarity / TRUST_REFERENCE, 0.0, 1.0)
@@ -96,18 +98,13 @@ class PermissionMatchModel(BaseTrustModel):
         confidence = np.where(seen_action, confidence, UNSEEN_ACTION_CONFIDENCE)
 
         non_admin = role != ADMIN
-        exfil_unseen = (~seen_action) & df["exfil_channel_flag"].to_numpy(dtype=bool) & non_admin
+        exfil_unseen = (~seen_action) & c["exfil_channel_flag"] & non_admin
         trust = np.where(exfil_unseen, np.minimum(trust, EXFIL_NO_BASELINE_TRUST), trust)
-        c1_write_cross = (
-            (df["asset_sensitivity"].to_numpy() == 1)
-            & np.isin(action, list(WRITE_ACTIONS))
-            & df["cross_domain_flag"].to_numpy(dtype=bool)
-            & non_admin
-        )
+        c1_write_cross = (c["asset_sensitivity"] == 1) & np.isin(action, list(WRITE_ACTIONS)) & c["cross_domain_flag"] & non_admin
         trust = np.where(c1_write_cross, np.minimum(trust, CROSS_DOMAIN_C1_WRITE_TRUST), trust)
 
         scores = FrameScores(
-            trust=trust, confidence=confidence, hard_gate=np.zeros(len(df), dtype=bool), reasons=[[] for _ in range(len(df))],
+            trust=trust, confidence=confidence, hard_gate=np.zeros(len(role), dtype=bool), reasons=[[] for _ in range(len(role))],
             extras={"role_affinity": p_role, "one_hop_similarity": similarity},
         )
         scores.add_reason(~seen_action, "m4_no_train_baseline_for_action_class")

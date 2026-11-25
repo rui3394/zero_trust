@@ -1,9 +1,26 @@
-"""M3: Causal DualGCN + Unidirectional GRU behavior model + Facade normal baseline deviation."""
+"""M3: causal DualGCN + unidirectional GRU behavior model with multi-head event prediction.
+
+Causality contract
+------------------
+Every quantity at step ``i`` is a function of steps ``<= i`` only:
+* the explicit graph links ``i`` to the previous ``explicit_window`` events (strictly lower
+  triangular plus the self loop);
+* the implicit graph is a learned attention over the previous ``implicit_window`` events with a
+  Gumbel-Softmax estimator during training (plain Softmax when scoring);
+* the recurrence is a unidirectional GRU whose state is never reset at a fixed block boundary.
+``causal_only=False`` is the ablation control group (full attention + bidirectional recurrence).
+
+An event is scored by how poorly its own ``action_canonical / host_class / asset_sensitivity /
+exfil_channel_flag / is_off_hours`` are predicted from the state *before* it. The four context
+heads are defined on fields every deployment shares, so the score stays meaningful on a target
+dataset whose action vocabulary was never seen during training.
+"""
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Mapping
 
 import numpy as np
 import pandas as pd
@@ -11,51 +28,55 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from zt_engine.data.graph_builder import explicit_causal_adjacency
 from zt_engine.models.base import BaseTrustModel, FrameScores
-from zt_engine.models.features import (
-    DEV_REF_PERCENTILE,
-    M3_RAW_INPUT_COLUMNS,
-    NLL_REF_PERCENTILE,
-    ROLE_INDEX,
-    EventWindows,
-    FeatureSpec,
-    build_windows,
-    encode_m3,
-    fit_feature_spec,
-)
+from zt_engine.models.features import ROLE_INDEX, FeatureSpec, encode_m3, fit_feature_spec
 from zt_engine.schema import M3_FEATURE_COLUMNS, M3_NUMERIC_COLUMNS, find_leaking_columns
 
-# Anti-leakage guard: the whitelist is validated at import time so a renamed column can never
-# smuggle `eval_*`, cheat words, metadata tokens or the device/Wazuh alert channel into M3.
+# Anti-leakage guard: validated at import time so a renamed column can never smuggle `eval_*`,
+# cheat words, metadata tokens or the device/Wazuh alert channel into M3.
 assert find_leaking_columns(M3_FEATURE_COLUMNS) == [], find_leaking_columns(M3_FEATURE_COLUMNS)
 assert "device_alert_level" not in M3_FEATURE_COLUMNS
 
 EMBEDDING_SIZES = (4, 4, 8, 2, 3, 8)  # role, domain, action, sensitivity, host_class, asset_cluster
-NLL_WEIGHT = 0.9
+HEADS: tuple[str, ...] = ("action", "host_class", "asset_sensitivity", "exfil_channel", "off_hours")
+HEAD_WEIGHTS = np.array([0.35, 0.20, 0.15, 0.15, 0.15])
 DEVIATION_WEIGHT = 0.6
-UNSEEN_ACTION_TRUST = 0.5
-UNSEEN_ACTION_CONFIDENCE = 0.15
-INFERENCE_BATCH = 256
+CONTRASTIVE_WEIGHT = 0.1
+REF_PERCENTILE = 99.0
+DEV_REF_PERCENTILE = 95.0
+UNSEEN_ACTION_CONFIDENCE = 0.7  # the action head is skipped, so the confidence follows
+DEFAULT_EXPLICIT_WINDOW = 50
+DEFAULT_IMPLICIT_WINDOW = 200
+BATCH_ROWS = 6_000  # cap on B * L per batch (memory of the gathered trailing windows)
+CROP_LENGTH = 96
 LOW_LIKELIHOOD_RATIO = 2.0
 
 
 @dataclass
 class M3TrainData:
-    """Full chronological context frame plus the positions that may contribute to the loss."""
+    """Chronological frame plus the positions that may contribute to the loss."""
 
     df: pd.DataFrame
     loss_mask: np.ndarray
 
 
-class CausalDualGCNGRU(nn.Module):
-    """Explicit (causal) + implicit (Gumbel-Softmax, causal-masked) 2-layer GCNs -> gate -> GRU.
+def resolve_device(device: str) -> torch.device:
+    """`auto` resolves to CUDA when available, otherwise CPU."""
+    if device == "auto":
+        return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    return torch.device(device)
 
-    Every quantity at step `i` is a function of steps `<= i` only: the explicit adjacency is
-    exactly zero above the diagonal, the implicit attention may only attend to keys `j <= i`, and
-    the recurrence is unidirectional. `causal_only=False` is the ablation control group (full
-    attention + bidirectional recurrence, i.e. the Bi-LSTM `<MASK>`-style future peeking).
-    """
+
+def band_mask(length: int, window: int, causal_only: bool = True, device: Any = None) -> torch.Tensor:
+    """`(L, L)` bool mask of the allowed links: `j <= i` (or everything) and `i - j < window`."""
+    index = torch.arange(length, device=device)
+    lower = index[None, :] <= index[:, None]
+    inside = index[None, :] > index[:, None] - window
+    return (lower & inside) if causal_only else torch.ones(length, length, dtype=torch.bool, device=device)
+
+
+class CausalDualGCNGRU(nn.Module):
+    """Explicit + implicit (Gumbel-Softmax) 2-layer GCNs -> gate -> unidirectional GRU -> heads."""
 
     def __init__(
         self,
@@ -67,9 +88,13 @@ class CausalDualGCNGRU(nn.Module):
         hidden_dim: int = 32,
         gcn_dim: int = 16,
         causal_only: bool = True,
+        explicit_window: int = DEFAULT_EXPLICIT_WINDOW,
+        implicit_window: int = DEFAULT_IMPLICIT_WINDOW,
     ) -> None:
         super().__init__()
         self.causal_only = causal_only
+        self.explicit_window = explicit_window
+        self.implicit_window = implicit_window
         self.tau = 1.0
         sizes = (len(ROLE_INDEX) + 1, n_domains, n_actions + 1, 4, 6, n_assets)  # +1 = unknown index
         self.embeddings = nn.ModuleList([nn.Embedding(size, dim) for size, dim in zip(sizes, EMBEDDING_SIZES)])
@@ -79,6 +104,7 @@ class CausalDualGCNGRU(nn.Module):
         self.explicit_2 = nn.Linear(gcn_dim, gcn_dim)
         self.query = nn.Linear(hidden_dim, 16, bias=False)
         self.key = nn.Linear(hidden_dim, 16, bias=False)
+        self.decay = nn.Parameter(torch.tensor(2.0))  # attention fade per step of distance
         self.implicit_1 = nn.Linear(hidden_dim, gcn_dim)
         self.implicit_2 = nn.Linear(gcn_dim, gcn_dim)
         self.fuse_gate = nn.Linear(2 * gcn_dim, gcn_dim)
@@ -87,58 +113,164 @@ class CausalDualGCNGRU(nn.Module):
         self.bi_proj = nn.Linear(2 * hidden_dim, hidden_dim) if not causal_only else nn.Identity()
         self.init_state = nn.Parameter(torch.zeros(hidden_dim))
         self.init_proj = nn.Linear(hidden_dim, hidden_dim)
-        self.decoder = nn.Linear(hidden_dim, n_actions)
+        self.head_action = nn.Linear(hidden_dim, n_actions)
+        self.head_host = nn.Linear(hidden_dim, 5)
+        self.head_sensitivity = nn.Linear(hidden_dim, 3)
+        self.head_binary = nn.Linear(hidden_dim, 2)  # exfil_channel_flag, is_off_hours
+        self.prototypes = nn.Parameter(torch.randn(len(ROLE_INDEX) + 1, hidden_dim) * 0.1)
 
-    def forward(
-        self,
-        cat: torch.Tensor,
-        num: torch.Tensor,
-        target: torch.Tensor,
-        same_host: torch.Tensor,
-        same_asset: torch.Tensor,
-        valid: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Return per-step NLL of `a_i` under the prediction made from steps `< i`, and states."""
-        x = torch.tanh(
-            self.in_proj(torch.cat([emb(cat[:, :, i]) for i, emb in enumerate(self.embeddings)] + [self.num_proj(num)], dim=-1))
+    def embed(self, cat: torch.Tensor, num: torch.Tensor) -> torch.Tensor:
+        parts = [emb(cat[..., i]) for i, emb in enumerate(self.embeddings)] + [self.num_proj(num)]
+        return torch.tanh(self.in_proj(torch.cat(parts, dim=-1)))
+
+    def node_features(
+        self, x: torch.Tensor, same_host: torch.Tensor, same_asset: torch.Tensor, valid: torch.Tensor
+    ) -> torch.Tensor:
+        """Graph-aggregated node states; row ``i`` only reads its own trailing band of rows ``<= i``.
+
+        Banded form of the dense lower-triangular adjacency: row ``i`` attends to at most the
+        previous ``window`` rows, so the cost is O(L * window) instead of O(L^2) and the online
+        path runs this very same function on the short trailing sequence.
+        """
+        if not self.causal_only:  # ablation control group: every row sees the whole block
+            return self._node_features_dense(x, same_host, same_asset, valid)
+        batch, length, _ = x.shape
+
+        def trailing(values: torch.Tensor, width: int) -> torch.Tensor:
+            """`(B, L, k) -> (B, L, width, k)`: for step `i` the rows `i, i-1, ..., i-width+1`.
+
+            A left padding of `width - 1` zero rows turns the trailing window into `unfold`, a
+            zero-copy view, so the aggregation is one small matrix product per layer.
+            """
+            padded = F.pad(values, (0, 0, width - 1, 0))
+            return padded.unfold(1, width, 1).permute(0, 1, 3, 2)
+
+        def is_past(width: int) -> torch.Tensor:
+            """`(1, 1, width)`: window slots that are *earlier* rows (the newest slot is the row itself)."""
+            return (torch.arange(width, device=x.device) < width - 1)[None, None, :]
+
+        def reachable(width: int) -> torch.Tensor:
+            """`(B, L, width)`: window slots that hold a real row (padding is never reachable)."""
+            padded = F.pad(valid, (width - 1, 0)).unfold(1, width, 1) > 0.5
+            return padded & (valid[:, :, None] > 0.5)
+
+        # ---- explicit graph: fixed weights over the trailing `explicit_window` rows
+        near = self.explicit_window
+        earlier = is_past(near)
+        same_h = (trailing(same_host[..., None], near)[..., 0] == same_host[:, :, None]) & (same_host[:, :, None] >= 0) & earlier
+        same_a = (trailing(same_asset[..., None], near)[..., 0] == same_asset[:, :, None]) & (same_asset[:, :, None] >= 0) & earlier
+        weight = 1.0 + 0.5 * same_h.to(x.dtype) + 0.5 * same_a.to(x.dtype)
+        weight = weight * reachable(near).to(x.dtype)
+        weight = weight / weight.sum(dim=2, keepdim=True).clamp_min(1e-6)
+        explicit = F.relu(torch.einsum("blw,blwg->blg", weight, trailing(self.explicit_1(x), near)))
+        explicit = F.relu(torch.einsum("blw,blwg->blg", weight, trailing(self.explicit_2(explicit), near)))
+
+        # ---- implicit graph: learned attention over the trailing `implicit_window` rows
+        far = self.implicit_window
+        logits = torch.einsum("ble,blce->blc", self.query(x), trailing(self.key(x), far)) / (self.key.out_features ** 0.5)
+        # slots are ordered oldest -> newest, so the distance of slot `w` is `far - 1 - w`
+        logits = logits - F.softplus(self.decay) * (far - 1 - torch.arange(far, device=x.device))[None, None, :].to(x.dtype)
+        reach = reachable(far)
+        logits = logits.masked_fill(~reach, -1e9)
+        attention = F.gumbel_softmax(logits, tau=self.tau, dim=-1) if self.training else torch.softmax(logits, dim=-1)
+        attention = attention * reach.to(x.dtype)
+        implicit = F.relu(torch.einsum("blc,blcg->blg", attention, trailing(self.implicit_1(x), far)))
+        implicit = F.relu(torch.einsum("blc,blcg->blg", attention, trailing(self.implicit_2(implicit), far)))
+
+        gate = torch.sigmoid(self.fuse_gate(torch.cat([explicit, implicit], dim=-1)))
+        return self.norm(gate * explicit + (1.0 - gate) * implicit)
+
+    def _node_features_dense(
+        self, x: torch.Tensor, same_host: torch.Tensor, same_asset: torch.Tensor, valid: torch.Tensor
+    ) -> torch.Tensor:
+        length = x.shape[1]
+        allowed = band_mask(length, self.explicit_window, self.causal_only, x.device)
+        strictly_lower = torch.tril(torch.ones(length, length, dtype=torch.bool, device=x.device), diagonal=-1)
+        same_host_edge = (same_host[:, :, None] == same_host[:, None, :]) & (same_host[:, :, None] >= 0)
+        same_asset_edge = (same_asset[:, :, None] == same_asset[:, None, :]) & (same_asset[:, :, None] >= 0)
+        adj = (
+            allowed[None].to(x.dtype) + 0.5 * (same_host_edge & strictly_lower[None]).to(x.dtype)
+            + 0.5 * (same_asset_edge & strictly_lower[None]).to(x.dtype)
         )
-        explicit = F.relu(torch.bmm(explicit_causal_adjacency(same_host, same_asset, valid), self.explicit_1(x)))
-        explicit = F.relu(torch.bmm(explicit_causal_adjacency(same_host, same_asset, valid), self.explicit_2(explicit)))
-
+        adj = adj * valid[:, None, :].to(x.dtype)
+        adj = adj / adj.sum(dim=-1, keepdim=True).clamp_min(1e-6)
+        explicit = F.relu(torch.bmm(adj, self.explicit_1(x)))
+        explicit = F.relu(torch.bmm(adj, self.explicit_2(explicit)))
         logits = torch.bmm(self.query(x), self.key(x).transpose(1, 2)) / (self.query.out_features ** 0.5)
-        n = x.shape[1]
-        index = torch.arange(n, device=x.device)
-        allowed = (index[None, :] <= index[:, None]) if self.causal_only else torch.ones(n, n, device=x.device)
-        logits = logits.masked_fill(allowed[None] == 0, -1e9).masked_fill(valid[:, None, :] == 0, -1e9)
+        if self.causal_only:
+            steps = torch.arange(length, device=x.device)
+            distance = (steps[:, None] - steps[None, :]).clamp_min(0).to(x.dtype)
+            logits = logits - F.softplus(self.decay) * distance[None]
+        reach = band_mask(length, self.implicit_window, self.causal_only, x.device)
+        logits = logits.masked_fill(~reach[None], -1e9).masked_fill(valid[:, None, :] == 0, -1e9)
         implicit_adj = F.gumbel_softmax(logits, tau=self.tau, dim=-1) if self.training else torch.softmax(logits, dim=-1)
         implicit = F.relu(torch.bmm(implicit_adj, self.implicit_1(x)))
         implicit = F.relu(torch.bmm(implicit_adj, self.implicit_2(implicit)))
-
         gate = torch.sigmoid(self.fuse_gate(torch.cat([explicit, implicit], dim=-1)))
-        h = self.norm(gate * explicit + (1.0 - gate) * implicit)
-        states, _ = self.gru(h)
-        states = self.bi_proj(states)
-        next_logits = self.decoder(states)
-        first = self.decoder(torch.tanh(self.init_proj(self.init_state)))[None, None, :].expand(x.shape[0], 1, -1)
-        prev_logits = torch.cat([first, next_logits[:, :-1]], dim=1)
-        nll = F.cross_entropy(prev_logits.reshape(-1, prev_logits.shape[-1]), target.reshape(-1), ignore_index=-1, reduction="none")
-        nll = nll.view_as(target).masked_fill(valid == 0, 0.0)
-        return nll, F.normalize(states, dim=-1)
+        return self.norm(gate * explicit + (1.0 - gate) * implicit)
+
+    def decode(self, states: torch.Tensor) -> dict[str, torch.Tensor]:
+        return {
+            "action": self.head_action(states),
+            "host_class": self.head_host(states),
+            "asset_sensitivity": self.head_sensitivity(states),
+            "binary": self.head_binary(states),
+        }
+
+    def initial_logits(self, batch: int) -> dict[str, torch.Tensor]:
+        """Prediction for the very first step of a subject, made from the learnable initial state."""
+        state = torch.tanh(self.init_proj(self.init_state))
+        return {name: head[None, None, :].expand(batch, 1, head.shape[-1]) for name, head in self.decode(state).items()}
+
+    def forward(
+        self, cat: torch.Tensor, num: torch.Tensor, same_host: torch.Tensor, same_asset: torch.Tensor, valid: torch.Tensor
+    ) -> tuple[dict[str, torch.Tensor], torch.Tensor]:
+        """Per-step predictions of step ``i`` made from the state at ``i - 1`` (never at ``i``)."""
+        x = self.embed(cat, num)
+        states = self.bi_proj(self.gru(self.node_features(x, same_host, same_asset, valid))[0])
+        logits = self.decode(states)
+        first = self.initial_logits(x.shape[0])
+        return {name: torch.cat([first[name], head[:, :-1]], dim=1) for name, head in logits.items()}, F.normalize(states, dim=-1)
+
+    def gru_step(self, hidden: torch.Tensor, node: torch.Tensor) -> torch.Tensor:
+        """One recurrent step for the online path (same cell and weights as the batch path)."""
+        return self.gru(node[None, None], hidden[None])[1][0]
 
 
-def resolve_device(device: str) -> torch.device:
-    """`auto` resolves to CUDA when available, otherwise CPU."""
-    if device == "auto":
-        return torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    return torch.device(device)
+def head_nll(out: dict[str, torch.Tensor], target: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    """Per-step negative log-likelihood of every head, shaped like the batch `(B, L)`."""
+    shape = target["action"].shape
+    binary = F.binary_cross_entropy_with_logits(out["binary"], target["binary"], reduction="none")
+    return {
+        "action": F.cross_entropy(out["action"].flatten(0, 1), target["action"].flatten(), ignore_index=-1, reduction="none").view(shape),
+        "host_class": F.cross_entropy(out["host_class"].flatten(0, 1), target["host_class"].flatten(), reduction="none").view(shape),
+        "asset_sensitivity": F.cross_entropy(out["asset_sensitivity"].flatten(0, 1), target["asset_sensitivity"].flatten(), reduction="none").view(shape),
+        "exfil_channel": binary[..., 0],
+        "off_hours": binary[..., 1],
+    }
+
+
+class OnlineBehaviorState:
+    """Per-subject incremental state for the single-request path (no pandas, no window rebuild).
+
+    Holds the embedded rows of the trailing ``implicit_window`` events (for the two graphs) and
+    the GRU hidden state, so a request costs one embedding lookup, one small graph aggregation
+    and one recurrent step.
+    """
+
+    __slots__ = ("rows", "hidden", "depth")
+
+    def __init__(self, window: int, hidden: torch.Tensor) -> None:
+        self.rows: deque[tuple[torch.Tensor, int, int]] = deque(maxlen=window)
+        self.hidden = hidden
+        self.depth = 0
 
 
 class BehaviorTrustModel(BaseTrustModel):
-    """Online causal DualGCN+GRU behavior evaluator with role-conditioned normal baseline comparison.
+    """Causal multi-head behavior evaluator with a role-prototype normal-baseline deviation.
 
     Anti-leakage guarantees:
-        - `causal_only=True` enforces strictly unidirectional recurrence and lower-triangular
-          explicit/implicit attention masks (zero future peeking).
+        - `causal_only=True`: strictly unidirectional recurrence and band-causal masks.
         - `allow_cheat_words=False` (the only supported value): cheat words never exist in the
           canonical Parquet, so they cannot be reintroduced here.
         - Never ingests `eval_*`, `atacante`, `_simulation`, `Description`, `content`, or `Level`.
@@ -151,9 +283,10 @@ class BehaviorTrustModel(BaseTrustModel):
         *,
         causal_only: bool = True,
         allow_cheat_words: bool = False,
-        window_size: int = 50,
+        window_size: int = DEFAULT_EXPLICIT_WINDOW,
         hidden_dim: int = 32,
         device: str = "auto",
+        implicit_window: int = DEFAULT_IMPLICIT_WINDOW,
     ) -> None:
         if allow_cheat_words:
             raise ValueError(
@@ -163,167 +296,212 @@ class BehaviorTrustModel(BaseTrustModel):
         self.causal_only = causal_only
         self.allow_cheat_words = allow_cheat_words
         self.window_size = window_size
+        self.implicit_window = implicit_window
         self.hidden_dim = hidden_dim
         self.device_name = device
         self.device = resolve_device(device)
         self.spec: FeatureSpec | None = None
         self.net: CausalDualGCNGRU | None = None
-        self.centroids: np.ndarray | None = None
+        self.ref_nll: np.ndarray | None = None  # per head: 99th percentile of normal train events
+        self.ref_dev: dict[str, float] = {}
         self.train_log: list[dict[str, float]] = []
         self._fitted_frame: pd.DataFrame | None = None
         self._fitted_cache: dict[str, np.ndarray] | None = None
+        self.online_states: dict[str, OnlineBehaviorState] = {}
+
+    # ------------------------------------------------------------------ encoding
+    def encode(self, df: pd.DataFrame) -> dict[str, np.ndarray]:
+        """Arrays for a frame: M3 inputs, per-head targets and the per-subject chronological order."""
+        assert self.spec is not None
+        feats = encode_m3(df.reset_index(drop=True), self.spec)
+        host = np.clip(df["host_class"].fillna(0).to_numpy(dtype=np.int64), 0, 4)
+        feats["target_host"] = host
+        feats["target_sens"] = np.clip(df["asset_sensitivity"].fillna(3).to_numpy(dtype=np.int64), 1, 3) - 1
+        feats["target_binary"] = np.stack(
+            [df["exfil_channel_flag"].to_numpy(dtype=np.float32), df["is_off_hours"].to_numpy(dtype=np.float32)], axis=1
+        )
+        feats["role"] = np.clip(feats["cat"][:, 0], 0, len(ROLE_INDEX))
+        time = df["timestamp"].to_numpy(dtype="datetime64[ns]").astype(np.int64)
+        order = np.lexsort((time, df["subject_id"].astype(str).to_numpy()))
+        feats["order"] = order
+        subjects = df["subject_id"].astype(str).to_numpy()[order]
+        change = np.flatnonzero(np.r_[True, subjects[1:] != subjects[:-1]])
+        feats["starts"] = np.r_[change, len(order)].astype(np.int64)
+        return feats
+
+    @staticmethod
+    def _groups(feats: dict[str, np.ndarray]) -> list[np.ndarray]:
+        """Row indices per subject, each in chronological order."""
+        return [feats["order"][a:b] for a, b in zip(feats["starts"], feats["starts"][1:])]
+
+    @staticmethod
+    def _batches(groups: list[np.ndarray]) -> list[list[int]]:
+        """Subjects batched so that B * L * L stays bounded (subjects of similar length together)."""
+        batches: list[list[int]] = []
+        for g in sorted(range(len(groups)), key=lambda i: len(groups[i])):
+            if batches and (len(batches[-1]) + 1) * len(groups[g]) <= BATCH_ROWS:
+                batches[-1].append(g)
+            else:
+                batches.append([g])
+        return batches
+
+    def _pad_batch(self, feats: dict[str, np.ndarray], groups: list[np.ndarray]) -> dict[str, torch.Tensor]:
+        length = max(len(g) for g in groups)
+        b = len(groups)
+        shape = (b, length)
+        cat = np.zeros(shape + (6,), dtype=np.int64)
+        num = np.zeros(shape + (len(M3_NUMERIC_COLUMNS),), dtype=np.float32)
+        data = {"host": np.full(shape, -1, dtype=np.int64), "asset": np.full(shape, -1, dtype=np.int64),
+                "valid": np.zeros(shape, dtype=np.float32), "role": np.zeros(shape, dtype=np.int64),
+                "t_action": np.full(shape, -1, dtype=np.int64), "t_host": np.zeros(shape, dtype=np.int64),
+                "t_sens": np.zeros(shape, dtype=np.int64), "t_binary": np.zeros(shape + (2,), dtype=np.float32)}
+        for row, idx in enumerate(groups):
+            n = len(idx)
+            cat[row, :n], num[row, :n] = feats["cat"][idx], feats["num"][idx]
+            data["host"][row, :n], data["asset"][row, :n] = feats["same_host"][idx], feats["same_asset"][idx]
+            data["valid"][row, :n], data["role"][row, :n] = 1.0, feats["role"][idx]
+            data["t_action"][row, :n], data["t_host"][row, :n] = feats["target"][idx], feats["target_host"][idx]
+            data["t_sens"][row, :n], data["t_binary"][row, :n] = feats["target_sens"][idx], feats["target_binary"][idx]
+        to = lambda a: torch.from_numpy(a).to(self.device)  # noqa: E731
+        return {"cat": to(cat), "num": to(num), "valid": to(data["valid"]), "role": to(data["role"]),
+                **{k: to(v) for k, v in data.items() if k not in ("valid", "role")}}
+
+    def _forward(self, batch: dict[str, torch.Tensor]) -> tuple[dict[str, torch.Tensor], torch.Tensor, dict[str, torch.Tensor]]:
+        out, states = self.net(batch["cat"], batch["num"], batch["host"], batch["asset"], batch["valid"])
+        target = {"action": batch["t_action"], "host_class": batch["t_host"], "asset_sensitivity": batch["t_sens"], "binary": batch["t_binary"]}
+        return out, states, head_nll(out, target)
 
     # ------------------------------------------------------------------ training
-    def fit(self, train_data: M3TrainData, *, epochs: int = 5, batch_size: int = 128, lr: float = 1e-3, seed: int = 42) -> BehaviorTrustModel:
-        """Train the causal DualGCN + GRU on normal train-split positions and fit Facade centroids."""
-        df, loss_mask = train_data.df, np.asarray(train_data.loss_mask, dtype=bool)
+    def fit(
+        self, train_data: M3TrainData, *, epochs: int = 5, batch_size: int = 32, lr: float = 1e-3,
+        seed: int = 42, steps_per_epoch: int = 150,
+    ) -> BehaviorTrustModel:
+        """Train on random crops of the train partition; fit per-head references (normal events only)."""
+        df, loss_mask = train_data.df.reset_index(drop=True), np.asarray(train_data.loss_mask, dtype=bool)
         torch.manual_seed(seed)
         np.random.seed(seed)
         self.device = resolve_device(self.device_name)
-        self.spec = fit_feature_spec(df[loss_mask])
-        feats = encode_m3(df, self.spec)
-        windows = build_windows(df, window_size=self.window_size)
-
+        self.spec = fit_feature_spec(df[loss_mask] if loss_mask.any() else df)
+        feats = self.encode(df)
+        groups = self._groups(feats)
         self.net = CausalDualGCNGRU(
-            self.spec.n_domains, self.spec.n_assets, self.spec.n_actions,
-            hidden_dim=self.hidden_dim, causal_only=self.causal_only,
+            self.spec.n_domains, self.spec.n_assets, self.spec.n_actions, hidden_dim=self.hidden_dim,
+            causal_only=self.causal_only, explicit_window=self.window_size, implicit_window=self.implicit_window,
         ).to(self.device)
-        window_of = windows.window_of_event()
-        train_ids = np.unique(window_of[loss_mask])
-
-        def batches(ids: np.ndarray, step: int):
-            for start in range(0, len(ids), step):
-                yield self._padded(feats, windows, ids[start : start + step], loss_mask if ids is train_ids else None)
-
+        # (subject, position) pairs whose prediction error may enter the loss.
+        eligible = np.array([(g, int(pos)) for g, idx in enumerate(groups) for pos in np.flatnonzero(loss_mask[idx])], dtype=np.int64)
+        if not len(eligible):
+            raise ValueError("no train-eligible event: check the loss mask")
         optimizer = torch.optim.Adam(self.net.parameters(), lr=lr)
         rng = np.random.RandomState(seed)
         self.train_log = []
+        self.net.train()
         for epoch in range(epochs):
-            self.net.train()
             self.net.tau = max(0.3, 1.0 - 0.2 * epoch)
-            order = rng.permutation(train_ids)
-            total, count = 0.0, 0
-            for tensors in batches(order, batch_size):
-                cat, num, target, host, asset, valid, use = (t.to(self.device) for t in tensors)
-                nll, _ = self.net(cat, num, target, host, asset, valid)
-                loss = (nll * use).sum() / use.sum().clamp_min(1.0)
+            totals = {name: 0.0 for name in HEADS}
+            for _ in range(steps_per_epoch):
+                rows = []
+                for g, pos in eligible[rng.randint(0, len(eligible), size=batch_size)]:
+                    idx = groups[g]
+                    start = int(np.clip(pos - rng.randint(0, CROP_LENGTH), 0, max(len(idx) - CROP_LENGTH, 0)))
+                    rows.append(idx[start : start + CROP_LENGTH])
+                padded = np.zeros((batch_size, max(len(r) for r in rows)), dtype=bool)
+                for row, idx in enumerate(rows):
+                    padded[row, : len(idx)] = loss_mask[idx]
+                batch = self._pad_batch(feats, rows)
+                out, states, nll = self._forward(batch)
+                use = batch["valid"] * torch.from_numpy(padded).to(self.device)
+                total = use.sum().clamp_min(1.0)
+                losses = {name: (nll[name] * use).sum() / total for name in HEADS}
+                # Facade-style role alignment: normal states are pulled to their role prototype.
+                contrastive = (1.0 - F.cosine_similarity(states, self.net.prototypes[batch["role"]], dim=-1)) * use
+                loss = sum(losses.values()) + CONTRASTIVE_WEIGHT * contrastive.sum() / total
                 optimizer.zero_grad()
                 loss.backward()
                 nn.utils.clip_grad_norm_(self.net.parameters(), 5.0)
                 optimizer.step()
-                total += float(nll.detach()[use > 0].sum())
-                count += int(use.sum())
-            self.train_log.append({"epoch": epoch + 1, "train_nll": total / max(count, 1), "tau": self.net.tau})
-
+                for name in HEADS:
+                    totals[name] += float(losses[name].detach())
+            self.train_log.append({"epoch": epoch + 1, **{f"nll_{name}": totals[name] / steps_per_epoch for name in HEADS}, "tau": self.net.tau})
         self._fitted_frame = df
-        self._fitted_cache = self._run(feats, windows)
-        self._fit_references(feats, self._fitted_cache, loss_mask)
+        self._fit_references(feats, loss_mask)
         return self
 
-    def _padded(self, feats: dict[str, np.ndarray], windows: EventWindows, ids: np.ndarray, loss_mask: np.ndarray | None):
-        lens = np.diff(windows.offsets)[ids]
-        n = int(lens.max())
-        b = len(ids)
-        cat = np.zeros((b, n, 6), dtype=np.int64)
-        num = np.zeros((b, n, len(M3_NUMERIC_COLUMNS)), dtype=np.float32)
-        target = np.full((b, n), -1, dtype=np.int64)
-        host = np.full((b, n), -1, dtype=np.int64)
-        asset = np.full((b, n), -1, dtype=np.int64)
-        valid = np.zeros((b, n), dtype=np.float32)
-        use = np.zeros((b, n), dtype=np.float32)
-        for row, w in enumerate(ids):
-            idx = windows.order[windows.offsets[w] : windows.offsets[w + 1]]
-            length = len(idx)
-            cat[row, :length] = feats["cat"][idx]
-            num[row, :length] = feats["num"][idx]
-            target[row, :length] = feats["target"][idx]
-            host[row, :length] = feats["same_host"][idx]
-            asset[row, :length] = feats["same_asset"][idx]
-            valid[row, :length] = 1.0
-            use[row, :length] = (feats["target"][idx] >= 0) & (loss_mask[idx] if loss_mask is not None else True)
-        return tuple(torch.from_numpy(a) for a in (cat, num, target, host, asset, valid, use))
-
-    def _run(self, feats: dict[str, np.ndarray], windows: EventWindows) -> dict[str, np.ndarray]:
+    # ------------------------------------------------------------------ batch scoring
+    def _run_groups(self, feats: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
+        """Score every event of a frame: per-head NLL, role-prototype deviation, history depth."""
+        n = len(feats["target"])
+        nll = np.zeros((n, len(HEADS)), dtype=np.float32)
+        dev = np.zeros(n, dtype=np.float32)
+        depth = np.zeros(n, dtype=np.int32)
+        groups = self._groups(feats)
+        prototypes = F.normalize(self.net.prototypes, dim=-1)
         self.net.eval()
-        n_events = len(feats["target"])
-        nll = np.zeros(n_events, dtype=np.float32)
-        state = np.zeros((n_events, self.hidden_dim), dtype=np.float32)
-        with torch.no_grad():
-            for start in range(0, windows.n_windows, INFERENCE_BATCH):
-                ids = np.arange(start, min(start + INFERENCE_BATCH, windows.n_windows))
-                cat, num, target, host, asset, valid, _ = (t.to(self.device) for t in self._padded(feats, windows, ids, None))
-                out_nll, out_state = self.net(cat, num, target, host, asset, valid)
-                for row, w in enumerate(ids):
-                    idx = windows.order[windows.offsets[w] : windows.offsets[w + 1]]
-                    nll[idx] = out_nll[row, : len(idx)].cpu().numpy()
-                    state[idx] = out_state[row, : len(idx)].cpu().numpy()
-        return {"nll": nll, "state": state, "position": windows.position_of_event()}
+        with torch.inference_mode():
+            for batch_ids in self._batches(groups):
+                members = [groups[g] for g in batch_ids]
+                batch = self._pad_batch(feats, members)
+                _, states, heads = self._forward(batch)
+                per_head = [heads[name] for name in HEADS]
+                deviation = 1.0 - (states * prototypes[batch["role"]]).sum(dim=-1)
+                for row, idx in enumerate(members):
+                    m = len(idx)
+                    for h, values in enumerate(per_head):
+                        nll[idx, h] = values[row, :m].float().cpu().numpy()
+                    dev[idx] = deviation[row, :m].float().cpu().numpy()
+                    depth[idx] = np.arange(m)
+        return {"nll": nll, "dev": dev, "depth": depth, "unseen": feats["unseen_action"], "roles": feats["role"]}
 
-    def _fit_references(self, feats: dict[str, np.ndarray], cache: dict[str, np.ndarray], loss_mask: np.ndarray) -> None:
-        assert self.spec is not None
-        usable = loss_mask & ~feats["unseen_action"] & (cache["position"] >= 1)
-        self.spec.ref_nll = float(np.percentile(cache["nll"][usable], NLL_REF_PERCENTILE)) if usable.any() else 1.0
-        roles = feats["cat"][:, 0]
-        centered = usable & (cache["position"] >= 3)
-        self.centroids = np.zeros((len(ROLE_INDEX) + 1, self.hidden_dim), dtype=np.float32)
-        for role in range(1, len(ROLE_INDEX) + 1):
-            rows = centered & (roles == role)
-            if rows.any():
-                self.centroids[role] = cache["state"][rows].mean(axis=0)
-        self.centroids[0] = cache["state"][centered].mean(axis=0) if centered.any() else 0.0
-        self.centroids = self.centroids / np.linalg.norm(self.centroids, axis=1, keepdims=True).clip(1e-6)
-        dev = self._deviation(cache["state"], roles)
-        self.spec.ref_dev = {}
+    def _fit_references(self, feats: dict[str, np.ndarray], loss_mask: np.ndarray) -> None:
+        cache = self._run_groups(feats)
+        usable = loss_mask & (cache["depth"] >= 1)
+        self.ref_nll = np.array([np.percentile(cache["nll"][usable, h], REF_PERCENTILE) for h in range(len(HEADS))])
+        dev = cache["dev"]
+        self.ref_dev = {}
         for role, name in sorted((v, k) for k, v in ROLE_INDEX.items()):
-            rows = usable & (roles == role)
-            self.spec.ref_dev[name] = float(np.percentile(dev[rows], DEV_REF_PERCENTILE)) if rows.any() else 1.0
+            rows = usable & (cache["roles"] == role)
+            self.ref_dev[name] = float(np.percentile(dev[rows], DEV_REF_PERCENTILE)) if rows.any() else 1.0
+        self._fitted_cache = cache
 
-    def _deviation(self, state: np.ndarray, roles: np.ndarray) -> np.ndarray:
-        return 1.0 - np.einsum("nd,nd->n", state, self.centroids[roles])
+    def _trust(
+        self, nll: np.ndarray, dev: np.ndarray, depth: np.ndarray, unseen: np.ndarray, roles_str: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray, dict[str, np.ndarray]]:
+        assert self.ref_nll is not None
+        ratio = nll / np.maximum(self.ref_nll, 1e-6)
+        weights = np.repeat(HEAD_WEIGHTS[None, :], len(ratio), axis=0)
+        # Unseen action class: the action head is skipped and the shared context heads keep scoring.
+        weights[unseen, 0] = 0.0
+        weights = weights / weights.sum(axis=1, keepdims=True)
+        risk = (weights * ratio).sum(axis=1)
+        ref_dev = np.array([self.ref_dev.get(role, 1.0) for role in roles_str], dtype=np.float64)
+        dev_ratio = dev / np.maximum(ref_dev, 1e-6)
+        trust = np.exp(-(0.9 * risk + DEVIATION_WEIGHT * np.clip(dev_ratio, 0.0, None)))
+        confidence = np.clip(0.3 + 0.7 * np.sqrt(depth / 10.0), 0.0, 1.0)
+        confidence = np.where(unseen, confidence * UNSEEN_ACTION_CONFIDENCE, confidence)
+        return trust, confidence, {"nll_ratio": risk, "head_nll_ratio": ratio, "deviation_ratio": dev_ratio}
 
-    # ------------------------------------------------------------------ scoring
-    def _raw(self, df: pd.DataFrame) -> dict[str, np.ndarray]:
-        assert self.spec is not None and self.net is not None
-        feats = encode_m3(df, self.spec)
-        cache = self._run(feats, build_windows(df, window_size=self.window_size))
-        return {**cache, "unseen_action": feats["unseen_action"], "roles": feats["cat"][:, 0]}
-
-    def raw_scores(self, df: pd.DataFrame, history: pd.DataFrame | None = None) -> dict[str, np.ndarray]:
-        """Per-event NLL / baseline deviation / position; `history` supplies prior events of the subject."""
-        if history is not None and len(history):
-            combined = pd.concat([history[self._columns(df)], df[self._columns(df)]], ignore_index=True)
-            raw = self._raw(combined)
-            return {k: v[-len(df) :] for k, v in raw.items()}
-        if self._fitted_frame is not None and df is self._fitted_frame and self._fitted_cache is not None:
-            feats_roles = np.clip(
-                df["subject_role_tier"].astype(str).map(ROLE_INDEX).fillna(0).to_numpy(dtype=np.int64), 0, len(ROLE_INDEX)
-            )
-            return {**self._fitted_cache, "unseen_action": ~df["action_canonical"].astype(str).isin(self.spec.action_index), "roles": feats_roles}
-        return self._raw(df.reset_index(drop=True))
-
-    @staticmethod
-    def _columns(df: pd.DataFrame) -> list[str]:
-        """Raw frame columns M3 reads (see `M3_RAW_INPUT_COLUMNS`)."""
-        return [c for c in M3_RAW_INPUT_COLUMNS if c in df.columns]
+    def score_columns(self, c: Mapping[str, np.ndarray]) -> FrameScores:
+        raise NotImplementedError("M3 scores whole frames (it needs subject and time order): use score_frame")
 
     def score_frame(self, df: pd.DataFrame, context: dict[str, Any] | None = None) -> FrameScores:
-        raw = self.raw_scores(df, (context or {}).get("history"))
-        assert self.spec is not None
-        ref_dev = np.array([self.spec.ref_dev.get(role, 1.0) for role in df["subject_role_tier"].astype(str)], dtype=np.float64)
-        nll_ratio = raw["nll"] / max(self.spec.ref_nll, 1e-6)
-        dev_ratio = self._deviation(raw["state"], raw["roles"]) / np.maximum(ref_dev, 1e-6)
-        trust = np.exp(-(NLL_WEIGHT * nll_ratio + DEVIATION_WEIGHT * np.clip(dev_ratio, 0.0, None)))
-        position = raw["position"]
-        confidence = np.where(position == 0, 0.3, np.where(position < 5, 0.6, 0.9))
-        unseen = raw["unseen_action"]
+        """Vectorized scoring. `context["history"]` = the subject's earlier events (optional)."""
+        history = (context or {}).get("history")
+        roles_str = df["subject_role_tier"].astype(str).to_numpy()
+        if history is not None and len(history):
+            combined = pd.concat([history, df.reset_index(drop=True)], ignore_index=True)
+            cache = self._run_groups(self.encode(combined))
+            cache = {k: v[len(history) :] for k, v in cache.items()}
+        elif self._fitted_cache is not None and self._fitted_frame is not None and len(df) == len(self._fitted_frame) and df["timestamp"].equals(self._fitted_frame["timestamp"]):
+            cache = self._fitted_cache
+        else:
+            cache = self._run_groups(self.encode(df.reset_index(drop=True)))
+        trust, confidence, extras = self._trust(cache["nll"], cache["dev"], cache["depth"], cache["unseen"], roles_str)
+        unseen = cache["unseen"]
         scores = FrameScores(
-            trust=np.where(unseen, UNSEEN_ACTION_TRUST, trust),
-            confidence=np.where(unseen, UNSEEN_ACTION_CONFIDENCE, confidence),
-            hard_gate=np.zeros(len(df), dtype=bool),
-            reasons=[[] for _ in range(len(df))],
-            extras={"nll": raw["nll"], "nll_ratio": nll_ratio, "deviation_ratio": dev_ratio},
+            trust=trust, confidence=confidence, hard_gate=np.zeros(len(trust), dtype=bool),
+            reasons=[[] for _ in range(len(trust))], extras=extras,
         )
-        scores.add_reason(unseen, "m3_unseen_action_class_no_train_baseline")
-        scores.add_reason(~unseen & (nll_ratio > LOW_LIKELIHOOD_RATIO), "m3_low_likelihood_next_action")
-        scores.add_reason(~unseen & (dev_ratio > LOW_LIKELIHOOD_RATIO), "m3_role_baseline_deviation")
+        scores.add_reason(unseen, "m3_unseen_action_class_context_heads_only")
+        scores.add_reason(~unseen & (extras["nll_ratio"] > LOW_LIKELIHOOD_RATIO), "m3_low_likelihood_event")
+        scores.add_reason(extras["deviation_ratio"] > LOW_LIKELIHOOD_RATIO, "m3_role_baseline_deviation")
         return scores

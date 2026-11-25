@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -22,7 +23,7 @@ from zt_engine.data.splits import (
     make_strict_temporal_split,
     select_unseen_users,
 )
-from zt_engine.engine.fusion import MODEL_ORDER, fuse_frame_scores
+from zt_engine.engine.fusion import MODEL_ORDER, TailRiskFusion, fuse_frame_scores
 from zt_engine.engine.gates import ALL_HARD_GATES, GATE_CRITICAL_DEVICE, GATE_DESCRIPTIONS, NO_GATE, compute_hard_gates
 from zt_engine.engine.mock_pep import DecisionAction
 from zt_engine.engine.policy_sazt import SAZTPolicyEngine
@@ -34,7 +35,7 @@ from zt_engine.eval.metrics import (
     peak_memory_mb,
     to_jsonable,
 )
-from zt_engine.models.base import normal_event_mask, set_purge_train_malicious
+from zt_engine.models.base import FrameScores, labeled_benign_mask, normal_event_mask, set_purge_train_malicious
 from zt_engine.models.m1_identity import IdentityTrustModel
 from zt_engine.models.m2_device import DeviceTrustModel
 from zt_engine.models.m3_behavior import M3TrainData, BehaviorTrustModel
@@ -42,6 +43,7 @@ from zt_engine.models.m4_permission import PermissionMatchModel
 from zt_engine.models.m5_context import ContextTrustModel
 
 TRUST_COLUMNS = tuple(f"trust_{m.split('_')[0]}" for m in MODEL_ORDER)
+CONF_COLUMNS = tuple(f"conf_{m.split('_')[0]}" for m in MODEL_ORDER)
 BLOCKING = frozenset({DecisionAction.BLOCK})
 CONTEXT_COLUMNS = CONTEXT_OUTPUT_COLUMNS  # columns produced by the causal context stage
 
@@ -112,7 +114,7 @@ def prepare_cert(df: pd.DataFrame, config: dict[str, Any], *, topology_source: p
         )
         ctx = ctx.sort_values("timestamp", kind="stable").reset_index(drop=True)
     del full, full_ctx
-    assert ctx["host_class"].notna().all() and ctx["is_own_host"].notna().all()
+    assert ctx["host_class"].notna().to_numpy().all() and ctx["is_own_host"].notna().to_numpy().all()
     splits = make_strict_temporal_split(ctx, split_cfg, seed=seed)
     assert set(splits.unseen_users) == set(unseen)
     loss_mask = np.zeros(len(ctx), dtype=bool)
@@ -148,6 +150,8 @@ class TrustPipeline:
         self.disabled_gates: dict[str, float] = {}
         self.gate_val_rates: dict[str, float] = {}
         self.thresholds: dict[str, float] = {}
+        fusion_cfg = config.get("fusion", {})
+        self.fusion = TailRiskFusion(tail_mass=float(fusion_cfg.get("tail_mass", 0.01)), seed=self.seed)
         self._ctx_scored: pd.DataFrame | None = None
         self._ctx_frame: pd.DataFrame | None = None  # the scored stream (independent of M3.fit)
         self.fit_seconds: float = 0.0
@@ -174,6 +178,7 @@ class TrustPipeline:
             batch_size=int(m3_cfg.get("batch_size", 128)),
             lr=float(m3_cfg.get("lr", 1e-3)),
             seed=self.seed,
+            steps_per_epoch=int(m3_cfg.get("steps_per_epoch", 60)),
         )
         self._ctx_frame, self._ctx_scored = prepared.ctx, None
         val_scored = self.score_trust(prepared.splits.val, reuse_ctx=True)
@@ -186,7 +191,7 @@ class TrustPipeline:
         calib = self.config.get("calibration", {})
         target_fpr = float(calib.get("target_val_fpr", 0.01))
         max_gate_rate = float(self.config.get("hard_gates", {}).get("max_benign_val_rate", 5e-4))
-        benign = normal_event_mask(val_scored)
+        benign = labeled_benign_mask(val_scored)
         val = val_scored.reset_index(drop=True)
         enabled = []
         for gate in ALL_HARD_GATES:
@@ -198,9 +203,19 @@ class TrustPipeline:
             else:
                 self.disabled_gates[gate] = rate
         self.enabled_gates = tuple(enabled)
+        # Fusion law: calibrated on the benign validation tails; the labels only decide between
+        # the product law and the non-negative log-odds law (never more than one weight per model).
+        self.fusion = TailRiskFusion(tail_mass=self.fusion.tail_mass, seed=self.seed).fit(
+            self._model_matrix(val, TRUST_COLUMNS), self._model_matrix(val, CONF_COLUMNS), benign,
+            val["eval_is_malicious_event"].to_numpy(dtype=bool),  # same positives as the evaluation
+        )
+        # The stream was scored before the fusion law existed: re-fuse it with the calibrated law.
+        if self._ctx_scored is not None:
+            self._ctx_scored = self._refuse(self._ctx_scored)
+        self.fusion_report = {"mode": self.fusion.mode, "tail_mass": self.fusion.tail_mass,
+                              "val_recall_at_fpr_1pct": self.fusion.comparison.get(self.fusion.mode, {}).get("recall_at_fpr_0.01")}
         gates = compute_hard_gates(val, self._frame_scores(val), enabled=self.enabled_gates)
-        fused = fuse_frame_scores(self._frame_scores(val), gate_mask=gates.mask)
-        risk = 1.0 - fused["trust_fused"]
+        risk = 1.0 - self._fuse_trust(val, gates.mask)
         benign_risk = risk[benign]
         self.thresholds = {
             "block": calibrate_threshold(benign_risk, target_fpr),
@@ -256,19 +271,37 @@ class TrustPipeline:
             scored[f"gate_{short}"] = scores.hard_gate
             if name == "m3_behavior":
                 scored["m3_nll_ratio"] = scores.extras["nll_ratio"]
-        gates = compute_hard_gates(df, frame_scores, enabled=self.enabled_gates)
-        fused = fuse_frame_scores(frame_scores, gate_mask=gates.mask)
-        ungated = fuse_frame_scores(frame_scores, gate_mask=None)["trust_fused"]
-        scored["hard_gated"] = fused["hard_gated"]
+        return self._refuse(scored, frame_scores)
+
+    def _refuse(self, scored: pd.DataFrame, frame_scores: dict[str, Any] | None = None) -> pd.DataFrame:
+        """(Re)apply hard gates + fusion on a frame that already carries the per-model columns."""
+        frame_scores = frame_scores if frame_scores is not None else self._frame_scores(scored)
+        gates = compute_hard_gates(scored, frame_scores, enabled=self.enabled_gates)
+        ungated = self._fuse_law(self._model_matrix(scored, TRUST_COLUMNS), self._model_matrix(scored, CONF_COLUMNS))
+        scored["hard_gated"] = gates.mask
         scored["gate_reason"] = gates.reason
-        scored["uncertainty"] = fused["uncertainty"]
-        scored["trust_fused"] = fused["trust_fused"]
-        scored["risk"] = 1.0 - fused["trust_fused"]
+        scored["uncertainty"] = fuse_frame_scores(frame_scores)["uncertainty"]
+        scored["trust_fused"] = np.where(gates.mask, 0.0, ungated)
+        scored["risk"] = 1.0 - scored["trust_fused"]
         scored["trust_ungated"] = ungated
         # Ranking score for low-FPR curves: gated events sort first, ordered by their pre-gate
         # evidence, so a hard gate never creates a block of tied maximum scores.
-        scored["risk_rank"] = np.where(gates.mask, 1.0 + (1.0 - ungated), 1.0 - fused["trust_fused"])
+        scored["risk_rank"] = np.where(gates.mask, 1.0 + (1.0 - ungated), 1.0 - ungated)
         return scored
+
+    @staticmethod
+    def _model_matrix(scored: pd.DataFrame, columns: tuple[str, ...]) -> np.ndarray:
+        return np.column_stack([scored[col].to_numpy(dtype=np.float64) for col in columns])
+
+    def _fuse_law(self, trust: np.ndarray, confidence: np.ndarray) -> np.ndarray:
+        """Fused trust before hard gates: the calibrated tail law, or the plain mean if unfitted."""
+        if self.fusion.is_fitted:
+            return self.fusion.fuse(trust, confidence)
+        return fuse_frame_scores({name: FrameScores(trust[:, i], confidence[:, i], np.zeros(len(trust), dtype=bool), [])
+                                  for i, name in enumerate(MODEL_ORDER)})["trust_fused"]
+
+    def _fuse_trust(self, scored: pd.DataFrame, gate_mask: np.ndarray) -> np.ndarray:
+        return np.where(gate_mask, 0.0, self._fuse_law(self._model_matrix(scored, TRUST_COLUMNS), self._model_matrix(scored, CONF_COLUMNS)))
 
     def decide(self, scored: pd.DataFrame, *, guard: bool | None = None) -> np.ndarray:
         """Policy decisions; `guard=False` evaluates the pure-threshold policy (SA-ZT guard off)."""
@@ -320,12 +353,12 @@ class TrustPipeline:
         }
         frame_scores["m3_behavior"] = self.models["m3_behavior"].score_frame(row, {"history": history})
         gates = compute_hard_gates(row, frame_scores, enabled=self.enabled_gates)
-        fused = fuse_frame_scores(frame_scores, gate_mask=gates.mask)
         gate_flags = {name: bool(frame_scores[name].hard_gate[0]) for name in MODEL_ORDER}
         fused_result = fuse_model_scores(
             {name: ModelScore(float(frame_scores[name].trust[0]), float(frame_scores[name].confidence[0]),
                               list(frame_scores[name].reasons[0]), name) for name in MODEL_ORDER},
             hard_gate_flags=gate_flags,
+            fusion=self.fusion,
         )
         if gates.mask[0]:
             fused_result = fused_result.__class__(0.0, 0.0, True, str(gates.reason[0]), fused_result.model_trust)
@@ -417,7 +450,7 @@ def evaluate_cert(pipe: TrustPipeline, prepared: PreparedData) -> dict[str, Any]
     result["false_block_rates_guard_off"] = compute_industrial_false_block_rates(
         unguarded, unguarded["decision"].isin(BLOCKING).to_numpy()
     )
-    benign_test = normal_event_mask(test_scored)
+    benign_test = labeled_benign_mask(test_scored)
     guarded = unguarded["decision"].isin(BLOCKING).to_numpy() & ~test_scored["decision"].isin(BLOCKING).to_numpy()
     result["own_host_readonly_guard"] = {
         "rule": "read-only access on the own terminal with no export channel: step-up instead of a "
@@ -439,7 +472,8 @@ ABLATION_KEYS = (
 
 
 def _compact(metrics: dict[str, Any]) -> dict[str, Any]:
-    return {k: v for k, v in metrics.items() if k in ABLATION_KEYS}
+    """Keep the ablation keys, filling absent ones (an FPR with no usable threshold) with None."""
+    return {k: metrics.get(k) for k in ABLATION_KEYS}
 
 
 def module_ablation(scored: pd.DataFrame) -> dict[str, Any]:
@@ -465,7 +499,7 @@ def decoy_subset_ablation(scored: pd.DataFrame) -> dict[str, Any]:
     }
 
 
-def spedia_without_m2(scored: pd.DataFrame, enabled_gates: tuple[str, ...]) -> dict[str, Any]:
+def spedia_without_m2(scored: pd.DataFrame, enabled_gates: tuple[str, ...], fusion: TailRiskFusion | None = None) -> dict[str, Any]:
     """Table C: zero Wazuh input (M1+M3+M4+M5, critical-device gate off) on labels that are not
     defined by the Wazuh level. Positives = label & ~`_simulation`, negatives = `_simulation` rows."""
     frame_scores = TrustPipeline._frame_scores(scored)
@@ -473,8 +507,11 @@ def spedia_without_m2(scored: pd.DataFrame, enabled_gates: tuple[str, ...]) -> d
     gated = compute_hard_gates(
         scored, frame_scores, enabled=tuple(g for g in enabled_gates if g != GATE_CRITICAL_DEVICE)
     ).mask
-    ungated = fuse_frame_scores(frame_scores, gate_mask=None)["trust_fused"]
-    fused = fuse_frame_scores(frame_scores, gate_mask=gated)["trust_fused"]
+    names = [name for name in MODEL_ORDER if name != "m2_device"]
+    trust = TrustPipeline._model_matrix(scored, tuple(f"trust_{n.split('_')[0]}" for n in names))
+    conf = TrustPipeline._model_matrix(scored, tuple(f"conf_{n.split('_')[0]}" for n in names))
+    ungated = fusion.fuse(trust, conf) if fusion is not None and fusion.is_fitted else fuse_frame_scores(frame_scores)["trust_fused"]
+    fused = np.where(gated, 0.0, ungated)
     risks = {
         "without_m2": np.where(gated, 1.0 + (1.0 - ungated), 1.0 - fused),
         "full_m1_to_m5": scored["risk_rank"].to_numpy(),
@@ -576,8 +613,11 @@ def evaluate_zero_shot(pipe: TrustPipeline, spedia_scored: pd.DataFrame) -> dict
         }
 
     sim_blocked = float((simulation & blocked).sum() / max(simulation.sum(), 1))
+    from zt_engine.transfer import transfer_settings
+
     return {
-        "ablation_c_without_m2": spedia_without_m2(scored, pipe.enabled_gates),
+        "transfer_settings": transfer_settings(pipe, scored),
+        "ablation_c_without_m2": spedia_without_m2(scored, pipe.enabled_gates, pipe.fusion.without("m2_device")),
         "note": "Zero-shot: no SPEDIA labels or events used for fitting; models come from CERT train only.",
         "events": int(len(scored)),
         "protocol_a_high_confidence": {
@@ -653,36 +693,66 @@ def evaluate_zero_shot(pipe: TrustPipeline, spedia_scored: pd.DataFrame) -> dict
     }
 
 
-def measure_latency(pipe: TrustPipeline, prepared: PreparedData, *, n_samples: int = 200, seed: int = 0) -> dict[str, float]:
-    """Per-request latency of the full path (5 models + gates + fusion + policy + PEP) in ms."""
+def online_consistency(verdicts: dict[Any, dict[str, Any]], batch: pd.DataFrame) -> dict[str, float]:
+    """Max |online - batch| difference over `verdicts` {row label: online verdict} for every model."""
+    from zt_engine.online import MODEL_NAMES
+
+    diff = {name: 0.0 for name in (*MODEL_NAMES, "fused")}
+    decisions = 0
+    for label, verdict in verdicts.items():
+        for i, name in enumerate(MODEL_NAMES):
+            diff[name] = max(diff[name], abs(verdict["model_scores"][name][0] - float(batch.at[label, f"trust_{name.split('_')[0]}"])))
+        diff["fused"] = max(diff["fused"], abs(verdict["fused"].trust_score - float(batch.at[label, "trust_fused"])))
+        decisions += int(verdict["action"] != batch.at[label, "decision"])
+    return {**{f"max_abs_diff_{name}": value for name, value in diff.items()}, "decision_mismatches": decisions, "rows": int(len(verdicts))}
+
+
+def measure_latency(
+    pipe: TrustPipeline, prepared: PreparedData, *, n_samples: int = 200, seed: int = 0, subjects: int = 24
+) -> dict[str, float]:
+    """Online single-request latency (5 models + hard gates + fusion + policy + Mock PEP) in ms.
+
+    Every event of the sampled subjects is fed to the online scorer in chronological order, so the
+    incremental M3 state is exactly what a live deployment would hold; only the sampled test
+    events are timed. The same pass reports how far the online path is from the batch scores.
+    """
     from zt_engine.engine.mock_pep import MockDualLayerPEP, PEPMode
+    from zt_engine.online import OnlineScorer
 
-    from zt_engine.models.features import WindowedHistory
-
-    ctx = prepared.ctx
-    windowed = WindowedHistory(ctx, window_size=pipe.models["m3_behavior"].window_size)
-    pep = MockDualLayerPEP(PEPMode.MODE2_DUAL_LAYER)
-    candidates = np.asarray(prepared.splits.test.index)
+    ctx = prepared.ctx.sort_values("timestamp", kind="stable")
     rng = np.random.RandomState(seed)
-    sample = rng.choice(candidates, size=min(n_samples, len(candidates)), replace=False)
-    ms = np.zeros(len(sample))
-    for i, idx in enumerate(sample):
-        row = ctx.loc[[idx]]
-        subject = str(row["subject_id"].iloc[0])
-        history = windowed.history(idx)  # the same window the batch evaluation used
-        started = time.perf_counter()
-        verdict = pipe.evaluate_event(row, history)
-        pep.enforce(
-            subject, str(row["asset_id"].iloc[0]), verdict["action"], asset_sensitivity=int(row["asset_sensitivity"].iloc[0])
-        )
-        ms[i] = (time.perf_counter() - started) * 1000.0
+    test_rows = ctx.loc[prepared.splits.test.index]
+    chosen = rng.permutation(sorted(set(test_rows["subject_id"].astype(str))))[:subjects]
+    scorer, pep = OnlineScorer(pipe), MockDualLayerPEP(PEPMode.MODE2_DUAL_LAYER)
+    timed, online = [], {}
+    for subject in chosen:
+        stream = ctx[ctx["subject_id"].astype(str) == subject]
+        candidates = stream.index[stream.index.isin(test_rows.index)].to_numpy()
+        picks = set(rng.choice(candidates, size=min(max(n_samples // max(len(chosen), 1), 1), len(candidates)), replace=False))
+        for label, row in stream.iterrows():
+            started = time.perf_counter()
+            verdict = scorer.submit(row)
+            if label in picks:
+                pep.enforce(subject, str(row["asset_id"]), verdict["action"], asset_sensitivity=int(row["asset_sensitivity"]))
+                timed.append((time.perf_counter() - started) * 1000.0)
+                online[label] = verdict
+    ms = np.array(timed)
+    batch = pipe.score(prepared.splits.test, reuse_ctx=True)
     return {
         "single_request_mean_ms": float(ms.mean()),
         "single_request_p50_ms": float(np.percentile(ms, 50)),
         "single_request_p95_ms": float(np.percentile(ms, 95)),
+        "single_request_max_ms": float(ms.max()),
         "single_request_samples": int(len(ms)),
-        "note": "Single-request path over the same M3 window the batch evaluation used (5 models + gates + fusion + policy + PEP).",
+        "consistency_online_vs_batch": online_consistency(online, batch),
+        "note": "Online path: incremental per-subject M3 state, no DataFrame on the hot path; "
+                "every event of the sampled subjects is replayed in order, only test events are timed.",
     }
+
+
+def ckpt_dir_check(base: Path, config: dict[str, Any]) -> Path:
+    """Where `run_mvp` keeps the last fitted pipeline (used by the `ZT_RESUME=1` debugging aid)."""
+    return base / config["outputs"]["checkpoints_dir"] / "trust_pipeline.pt"
 
 
 def run_mvp(config_path: str | Path, *, base_dir: str | Path = ".") -> dict[str, Any]:
@@ -701,7 +771,10 @@ def run_mvp(config_path: str | Path, *, base_dir: str | Path = ".") -> dict[str,
         if Path(proc["cert_parquet"]).name != Path(full_parquet).name:
             topology = load_topology_source(base / full_parquet)
     prepared = prepare_cert(cert, config, topology_source=topology)
-    pipe = TrustPipeline(config).fit(prepared)
+    resume = os.environ.get("ZT_RESUME") == "1"  # debugging aid: reuse the last fitted pipeline
+    pipe = TrustPipeline.load(ckpt_dir_check(base, config)) if resume else TrustPipeline(config).fit(prepared)
+    if not resume:
+        pipe.save(ckpt_dir_check(base, config))
 
     results = evaluate_cert(pipe, prepared)
     spedia_started = time.perf_counter()
@@ -711,6 +784,8 @@ def run_mvp(config_path: str | Path, *, base_dir: str | Path = ".") -> dict[str,
     results["zero_shot_cert_to_spedia"] = evaluate_zero_shot(pipe, spedia_scored)
     # Table B: refit everything with the 2010 answer keys closed (fully unsupervised).
     try:
+        if resume:
+            raise RuntimeError("skipped in resume mode")
         unsup_config = {**config, "training": {**config.get("training", {}), "purge_train_malicious": False}}
         unsup_prepared = prepare_cert(cert, unsup_config, topology_source=topology)
         unsup = TrustPipeline(unsup_config).fit(unsup_prepared)
@@ -734,6 +809,7 @@ def run_mvp(config_path: str | Path, *, base_dir: str | Path = ".") -> dict[str,
     }
     results["peak_memory_mb"] = peak_memory_mb()
     results["total_runtime_seconds"] = time.perf_counter() - started
+    results["fusion"] = {**pipe.fusion_report, "comparison_on_val": pipe.fusion.comparison}
     results["m3_feature_columns"] = pipe.m3_feature_columns()
     results["fusion_input_columns"] = pipe.fusion_input_columns()
     results["device"] = str(pipe.models["m3_behavior"].device)
@@ -783,6 +859,8 @@ def _ablation_table(title: str, rows: dict[str, Any], note: str = "") -> list[st
         lines += [f"_{note}_", ""]
     lines += ["| System | ROC-AUC | PR-AUC | R@0.1% | R@0.5% | R@1% | R@5% |", "| --- | --- | --- | --- | --- | --- | --- |"]
     for name, m in rows.items():
+        if m.get("roc_auc") is None or m.get("roc_auc") != m.get("roc_auc"):
+            continue  # a label with no positives / no negatives has no curve
         lines.append(
             f"| {name} | {m['roc_auc']:.4f} | {m['pr_auc']:.4f} | {_pct(m['recall_at_fpr_0.001'])} | "
             f"{_pct(m['recall_at_fpr_0.005'])} | {_pct(m['recall_at_fpr_0.01'])} | {_pct(m['recall_at_fpr_0.05'])} |"
