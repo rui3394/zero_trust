@@ -1,45 +1,79 @@
 """Single-request online path: five models -> hard gates -> fusion -> SA-ZT, with no pandas on the hot path.
 
 Every request is scored by the same model code as the batch evaluation (`score_columns` receives
-one-element arrays, the M3 network runs the same graph / GRU cell on the trailing window), so
-`OnlineScorer.submit` and `TrustPipeline.score` agree up to floating-point accumulation. M3 keeps
-an incremental state per subject: the embedded rows of its trailing window and the GRU hidden
-state, which is why a request costs one embedding lookup, one small graph aggregation and one
-recurrent step instead of rebuilding a DataFrame and re-encoding a window.
+one-element arrays, and M3 runs exact O(W) incremental 2-layer causal graph aggregation + one GRU
+cell step from cached Layer-1 buffers), so `OnlineScorer.submit` and `TrustPipeline.score` agree
+up to floating-point accumulation (`< 1e-6`) while avoiding full-window recomputation.
 """
 
 from __future__ import annotations
 
 import math
-from collections import deque
 from typing import Any, Mapping
 
 import numpy as np
 import pandas as pd
 import torch
+import torch.nn.functional as F
 
+from zt_engine.engine.fusion import FusedTrustResult
 from zt_engine.engine.gates import hard_gate_for_row
 from zt_engine.engine.policy_sazt import SAZTPolicyEngine
 from zt_engine.models.features import ROLE_INDEX
+from zt_engine.models.m3_behavior import DEVIATION_WEIGHT, HEAD_WEIGHTS, UNSEEN_ACTION_CONFIDENCE
 
 MODEL_NAMES: tuple[str, ...] = ("m1_identity", "m2_device", "m3_behavior", "m4_permission", "m5_context")
+_CONTEXT_HEAD_WEIGHTS = HEAD_WEIGHTS.copy()
+_CONTEXT_HEAD_WEIGHTS[0] = 0.0
+_CONTEXT_HEAD_WEIGHTS = _CONTEXT_HEAD_WEIGHTS / _CONTEXT_HEAD_WEIGHTS.sum()
 
 
-def _bce(logit: torch.Tensor, target: bool) -> float:
-    """Binary cross-entropy with logits: `softplus(z) - z * y`."""
-    z = float(logit)
-    return float(torch.nn.functional.softplus(logit)) - z * float(bool(target))
+def _bce_scalar(z: float, target: bool) -> float:
+    """Numerically stable scalar binary cross-entropy with logits."""
+    softplus = z + math.log1p(math.exp(-z)) if z > 0.0 else math.log1p(math.exp(z))
+    return softplus - (z if target else 0.0)
+
+
+class _RingTensor:
+    """Contiguous 2x-capacity ring buffer returning zero-copy trailing views in amortized O(1)."""
+
+    __slots__ = ("cap", "buf", "pos")
+
+    def __init__(self, cap: int, width: int, *, dtype: torch.dtype, device: torch.device) -> None:
+        self.cap = cap
+        shape = (2 * cap, width) if width > 0 else (2 * cap,)
+        self.buf = torch.empty(shape, dtype=dtype, device=device)
+        self.pos = 0
+
+    def append_and_view(self, item: torch.Tensor) -> torch.Tensor:
+        if self.pos == 2 * self.cap:
+            self.buf[: self.cap].copy_(self.buf[self.cap :])
+            self.pos = self.cap
+        self.buf[self.pos] = item
+        self.pos += 1
+        start = self.pos - self.cap if self.pos > self.cap else 0
+        return self.buf[start : self.pos]
+
+    def rollback_one(self) -> None:
+        if self.pos > 0:
+            self.pos -= 1
 
 
 class _SubjectState:
-    __slots__ = ("rows", "hosts", "assets", "codes", "hidden", "depth")
+    """Incremental per-subject M3 cache: Layer-1/2 graph inputs, keys, and GRU hidden state."""
 
-    def __init__(self, window: int, hidden: torch.Tensor) -> None:
-        self.rows: deque[torch.Tensor] = deque(maxlen=window)
-        self.hosts: deque[int] = deque(maxlen=window)
-        self.assets: deque[int] = deque(maxlen=window)
+    __slots__ = ("e1", "e2", "hosts", "assets", "i1", "i2", "keys", "codes", "hidden", "depth")
+
+    def __init__(self, near: int, far: int, gcn_dim: int, key_dim: int, hidden_dim: int, device: torch.device) -> None:
+        self.e1 = _RingTensor(near, gcn_dim, dtype=torch.float32, device=device)
+        self.e2 = _RingTensor(near, gcn_dim, dtype=torch.float32, device=device)
+        self.hosts = _RingTensor(near, 0, dtype=torch.long, device=device)
+        self.assets = _RingTensor(near, 0, dtype=torch.long, device=device)
+        self.i1 = _RingTensor(far, gcn_dim, dtype=torch.float32, device=device)
+        self.i2 = _RingTensor(far, gcn_dim, dtype=torch.float32, device=device)
+        self.keys = _RingTensor(far, key_dim, dtype=torch.float32, device=device)
         self.codes: dict[str, int] = {}
-        self.hidden = hidden
+        self.hidden = torch.zeros(1, hidden_dim, dtype=torch.float32, device=device)
         self.depth = 0
 
 
@@ -53,69 +87,148 @@ class OnlineScorer:
         self.states: dict[str, _SubjectState] = {}
         self.calls = 0
 
+        # Precompute immutable eval-time M3 constants once to keep the per-request hot path minimal.
+        net = self.m3.net
+        net.eval()
+        self._device = self.m3.device
+        self._near = int(net.explicit_window)
+        self._far = int(net.implicit_window)
+        self._gcn_dim = int(net.explicit_1.out_features)
+        self._key_dim = int(net.key.out_features)
+        self._inv_sqrt_k = 1.0 / math.sqrt(self._key_dim)
+        with torch.inference_mode():
+            decay_val = float(F.softplus(net.decay))
+            self._decay_offsets = decay_val * torch.arange(self._far - 1, -1, -1, dtype=torch.float32, device=self._device)
+            self._prototypes = F.normalize(net.prototypes, dim=-1)
+            init_logits = net.initial_logits(1)
+            self._init_logits = {name: head[0, 0] for name, head in init_logits.items()}
+        self._ref_nll_inv = 1.0 / np.maximum(self.m3.ref_nll, 1e-6)
+        self._cat_buf = torch.empty((6,), dtype=torch.long, device=self._device)
+        self._num_buf = torch.empty((8,), dtype=torch.float32, device=self._device)
+
     def reset(self) -> None:
         self.states.clear()
         self.calls = 0
 
     # ------------------------------------------------------------------ M3 incremental state
-    def _m3(self, subject: str, row: Mapping[str, Any]) -> dict[str, Any]:
+    def _m3(self, subject: str, row: Mapping[str, Any], *, learn: bool = True) -> dict[str, Any]:
         m3, spec, net = self.m3, self.m3.spec, self.m3.net
+        role_str = str(row.get("subject_role_tier", ""))
         action = spec.action_index.get(str(row.get("action_canonical", "")))
-        cat = np.array([[
-            ROLE_INDEX.get(str(row.get("subject_role_tier", "")), 0),
-            spec.domain_index.get(str(row.get("subject_domain", "")), 0),
-            0 if action is None else action + 1,
-            int(row.get("asset_sensitivity", 3) or 0),
-            int(row.get("host_class", 0) or 0) + 1,
-            spec.asset_cluster_index.get(str(row.get("asset_id", "")), 0),
-        ]], dtype=np.int64)
+        role_idx = ROLE_INDEX.get(role_str, 0)
+        host_cls = int(row.get("host_class", 0) or 0)
+        sens_raw = row.get("asset_sensitivity", 3)
+        sens_val = 0 if (sens_raw is None or (isinstance(sens_raw, float) and math.isnan(sens_raw))) else int(sens_raw)
+        sens_cat = min(max(sens_val, 0), 3)
+        sens_target = min(max(sens_val if sens_val > 0 else 3, 1), 3) - 1
+        exfil = bool(row.get("exfil_channel_flag", False))
+        off_hours = bool(row.get("is_off_hours", False))
+
+        self._cat_buf[0] = role_idx
+        self._cat_buf[1] = spec.domain_index.get(str(row.get("subject_domain", "")), 0)
+        self._cat_buf[2] = 0 if action is None else action + 1
+        self._cat_buf[3] = sens_cat
+        self._cat_buf[4] = host_cls + 1
+        self._cat_buf[5] = spec.asset_cluster_index.get(str(row.get("asset_id", "")), 0)
+
         hour = float(row.get("hour_of_day", 12))
-        num = np.array([[
-            math.sin(2 * math.pi * hour / 24.0), math.cos(2 * math.pi * hour / 24.0),
-            float(bool(row.get("is_off_hours", False))), float(bool(row.get("is_weekend", False))),
-            float(bool(row.get("exfil_channel_flag", False))), float(bool(row.get("cross_domain_flag", False))),
-            float(row.get("log_time_gap", 0.0) or 0.0), math.log1p(float(row.get("recent_cross_host_count", 0) or 0.0)) / 3.0,
-        ]], dtype=np.float32)
+        angle = 2.0 * math.pi * hour / 24.0
+        self._num_buf[0] = math.sin(angle)
+        self._num_buf[1] = math.cos(angle)
+        self._num_buf[2] = float(off_hours)
+        self._num_buf[3] = float(bool(row.get("is_weekend", False)))
+        self._num_buf[4] = float(exfil)
+        self._num_buf[5] = float(bool(row.get("cross_domain_flag", False)))
+        self._num_buf[6] = float(row.get("log_time_gap", 0.0) or 0.0)
+        self._num_buf[7] = math.log1p(float(row.get("recent_cross_host_count", 0) or 0.0)) / 3.0
+
         state = self.states.get(subject)
         if state is None:
-            state = self.states[subject] = _SubjectState(
-                net.implicit_window, torch.zeros(1, self.m3.hidden_dim, device=self.m3.device)
-            )
-        host_code = state.codes.setdefault(f"h:{row.get('host_id', '')}", len(state.codes))
-        asset_code = state.codes.setdefault(f"a:{row.get('asset_id', '')}", len(state.codes))
+            state = _SubjectState(self._near, self._far, self._gcn_dim, self._key_dim, m3.hidden_dim, self._device)
+            if learn:
+                self.states[subject] = state
+
+        h_key = f"h:{row.get('host_id', '')}"
+        a_key = f"a:{row.get('asset_id', '')}"
+        host_code = state.codes.setdefault(h_key, len(state.codes)) if learn else state.codes.get(h_key, -2)
+        asset_code = state.codes.setdefault(a_key, len(state.codes)) if learn else state.codes.get(a_key, -2)
+
         with torch.inference_mode():
-            x = net.embed(torch.from_numpy(cat).to(self.m3.device)[None], torch.from_numpy(num).to(self.m3.device)[None])  # (1,1,d)
-            hosts = torch.tensor([[*state.hosts, host_code]], dtype=torch.long, device=self.m3.device)
-            assets = torch.tensor([[*state.assets, asset_code]], dtype=torch.long, device=self.m3.device)
-            window = torch.cat([*state.rows, x], dim=1) if state.rows else x
-            node = net.node_features(window, hosts, assets, torch.ones(1, window.shape[1], device=self.m3.device))[:, -1]
-            # Decode from the state *before* this event (strictly causal), then absorb the event.
-            if state.depth == 0:  # first event of a subject: the learnable initial state
-                logits = {name: head[0] for name, head in net.initial_logits(1).items()}
+            # 1) Single-row embedding + 4 linear projections (O(1), independent of window length).
+            x = net.embed(self._cat_buf, self._num_buf)  # (hidden_dim,)
+            e1_in_t = net.explicit_1(x)
+            i1_in_t = net.implicit_1(x)
+            q_t = net.query(x)
+            k_t = net.key(x)
+
+            # 2) Explicit 2-layer causal graph step over trailing <= explicit_window cached rows.
+            e1_win = state.e1.append_and_view(e1_in_t)
+            h_win = state.hosts.append_and_view(torch.tensor(host_code, dtype=torch.long, device=self._device))
+            a_win = state.assets.append_and_view(torch.tensor(asset_code, dtype=torch.long, device=self._device))
+            m = e1_win.shape[0]
+            w_exp = torch.ones(m, dtype=torch.float32, device=self._device)
+            if m > 1:
+                if host_code >= 0:
+                    w_exp[:-1] += 0.5 * (h_win[:-1] == host_code).to(torch.float32)
+                if asset_code >= 0:
+                    w_exp[:-1] += 0.5 * (a_win[:-1] == asset_code).to(torch.float32)
+            w_exp = w_exp / w_exp.sum().clamp_min(1e-6)
+            exp_l1 = F.relu(torch.mv(e1_win.t(), w_exp))
+            e2_win = state.e2.append_and_view(net.explicit_2(exp_l1))
+            exp_l2 = F.relu(torch.mv(e2_win.t(), w_exp))
+
+            # 3) Implicit 2-layer causal graph step over trailing <= implicit_window cached rows.
+            i1_win = state.i1.append_and_view(i1_in_t)
+            k_win = state.keys.append_and_view(k_t)
+            p = i1_win.shape[0]
+            attn_logits = torch.mv(k_win, q_t) * self._inv_sqrt_k - self._decay_offsets[self._far - p :]
+            attn = torch.softmax(attn_logits, dim=-1)
+            imp_l1 = F.relu(torch.mv(i1_win.t(), attn))
+            i2_win = state.i2.append_and_view(net.implicit_2(imp_l1))
+            imp_l2 = F.relu(torch.mv(i2_win.t(), attn))
+
+            # 4) Gated fusion + LayerNorm -> 1-step GRU update.
+            gate = torch.sigmoid(net.fuse_gate(torch.cat((exp_l2, imp_l2), dim=-1)))
+            node = net.norm(gate * exp_l2 + (1.0 - gate) * imp_l2)
+
+            # Decode strictly from the state *before* absorbing this event.
+            if state.depth == 0:
+                logits = self._init_logits
             else:
-                logits = net.decode(net.bi_proj(state.hidden))
-            target_action = action if action is not None else 0
-            probabilities = {name: torch.softmax(logits[name][0], -1) for name in ("action", "host_class", "asset_sensitivity")}
-            nll = np.array([
-                -math.log(max(float(probabilities["action"][target_action]), 1e-12)) if action is not None else 0.0,
-                -math.log(max(float(probabilities["host_class"][min(max(int(row.get("host_class", 0) or 0), 0), 4)]), 1e-12)),
-                -math.log(max(float(probabilities["asset_sensitivity"][min(max(int(row.get("asset_sensitivity", 3) or 3), 1), 3) - 1]), 1e-12)),
-                _bce(logits["binary"][0, 0], bool(row.get("exfil_channel_flag", False))),
-                _bce(logits["binary"][0, 1], bool(row.get("is_off_hours", False))),
-            ])
-            state.hidden = net.gru_step(state.hidden, node[0])
-            vector = torch.nn.functional.normalize(net.bi_proj(state.hidden)[0], dim=-1)
-            prototype = torch.nn.functional.normalize(net.prototypes, dim=-1)[cat[0, 0]]
-            dev = float(1.0 - (vector * prototype).sum())
-        state.rows.append(x)  # (1, 1, d): concatenated along the time axis
-        state.hosts.append(host_code)
-        state.assets.append(asset_code)
+                dec = net.decode(net.bi_proj(state.hidden))
+                logits = {name: head[0] for name, head in dec.items()}
+
+            next_hidden = net.gru_step(state.hidden, node)
+            vector = F.normalize(net.bi_proj(next_hidden)[0], dim=-1)
+            dev = float(1.0 - torch.dot(vector, self._prototypes[role_idx]))
+
+            act_nll = 0.0 if action is None else float(-F.log_softmax(logits["action"], dim=-1)[action])
+            host_nll = float(-F.log_softmax(logits["host_class"], dim=-1)[min(max(host_cls, 0), 4)])
+            sens_nll = float(-F.log_softmax(logits["asset_sensitivity"], dim=-1)[sens_target])
+            bin_logits = logits["binary"]
+            exfil_nll = _bce_scalar(float(bin_logits[0]), exfil)
+            off_nll = _bce_scalar(float(bin_logits[1]), off_hours)
+
         depth = state.depth
-        state.depth += 1
+        if learn:
+            state.hidden = next_hidden
+            state.depth = depth + 1
+        else:
+            for ring in (state.e1, state.e2, state.hosts, state.assets, state.i1, state.i2, state.keys):
+                ring.rollback_one()
+
+        nll = np.array([act_nll, host_nll, sens_nll, exfil_nll, off_nll], dtype=np.float64)
         self.last = {"nll": nll, "dev": dev, "depth": depth, "unseen": action is None}
-        trust, confidence, _ = self.m3._trust(nll[None], np.array([dev]), np.array([depth]), np.array([action is None]), np.array([str(row.get("subject_role_tier", ""))]))
+        ratios = nll * self._ref_nll_inv
+        weights = _CONTEXT_HEAD_WEIGHTS if action is None else HEAD_WEIGHTS
+        risk = float(np.dot(weights, ratios))
+        dev_ratio = dev / max(m3.ref_dev.get(role_str, 1.0), 1e-6)
+        trust = math.exp(-(0.9 * risk + DEVIATION_WEIGHT * max(dev_ratio, 0.0)))
+        confidence = min(1.0, max(0.0, 0.3 + 0.7 * math.sqrt(depth / 10.0)))
+        if action is None:
+            confidence *= UNSEEN_ACTION_CONFIDENCE
         return {
-            "trust": float(trust[0]), "confidence": float(confidence[0]), "gate": False,
+            "trust": trust, "confidence": confidence, "gate": False,
             "reasons": ["m3_unseen_action_class_context_heads_only"] if action is None else [],
         }
 
@@ -125,7 +238,7 @@ class OnlineScorer:
         self.calls += 1
         event = {key: (value.item() if hasattr(value, "item") and not isinstance(value, str) else value) for key, value in dict(row).items()}
         scores = {name: self.pipe.models[name].score_row(event) for name in MODEL_NAMES if name != "m3_behavior"}
-        m3 = self._m3(str(event.get("subject_id", "")), event)
+        m3 = self._m3(str(event.get("subject_id", "")), event, learn=learn)
         scores["m3_behavior"] = m3
         trust = np.array([[scores[name]["trust"] if name == "m3_behavior" else float(scores[name].trust[0]) for name in MODEL_NAMES]])
         confidence = np.array([[scores[name]["confidence"] if name == "m3_behavior" else float(scores[name].confidence[0]) for name in MODEL_NAMES]])
@@ -136,7 +249,6 @@ class OnlineScorer:
         }
         reason = hard_gate_for_row(event, gates, enabled=self.pipe.enabled_gates)
         fused = 0.0 if reason else float(self.pipe.fusion.fuse(trust, confidence)[0])
-        from zt_engine.engine.fusion import FusedTrustResult
 
         result = FusedTrustResult(
             fused, 0.0, bool(reason), reason or None,

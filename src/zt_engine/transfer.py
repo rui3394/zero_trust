@@ -50,8 +50,14 @@ def independent_labels(rest: pd.DataFrame) -> tuple[dict[str, np.ndarray], np.nd
     return labels, sim
 
 
-def fused_risk(pipe: Any, frame: pd.DataFrame, names: tuple[str, ...], m5: ContextTrustModel | None = None) -> np.ndarray:
-    """Fused risk for the models in `names` (hard-gated events rank above 1), optionally an adapted M5."""
+def fused_risk(
+    pipe: Any,
+    frame: pd.DataFrame,
+    names: tuple[str, ...],
+    m5: ContextTrustModel | None = None,
+    fusion_override: Any | None = None,
+) -> np.ndarray:
+    """Fused risk for the models in `names` (hard-gated events rank above 1), optionally an adapted M5/fusion."""
     scores = pipe._frame_scores(frame)
     if m5 is not None:
         s = m5.score_columns(m5.columns_of(frame))
@@ -61,7 +67,8 @@ def fused_risk(pipe: Any, frame: pd.DataFrame, names: tuple[str, ...], m5: Conte
 
     enabled = tuple(g for g in pipe.enabled_gates if "m2_device" in names or g != GATE_CRITICAL_DEVICE)
     gated = compute_hard_gates(frame, scores, enabled=enabled).mask
-    fusion = pipe.fusion if len(names) == len(MODEL_ORDER) else pipe.fusion.without(*(m for m in MODEL_ORDER if m not in names))
+    base_fusion = fusion_override if fusion_override is not None else pipe.fusion
+    fusion = base_fusion if len(names) == len(MODEL_ORDER) else base_fusion.without(*(m for m in MODEL_ORDER if m not in names))
     ungated = fusion.fuse(np.column_stack([scores[n].trust for n in names]), np.column_stack([scores[n].confidence for n in names]))
     return np.where(gated, 1.0 + (1.0 - ungated), 1.0 - ungated)
 
@@ -97,12 +104,29 @@ def transfer_settings(pipe: Any, scored: pd.DataFrame, *, fraction: float = 0.2,
         out["strict_zero_shot"][variant] = _report(fused_risk(pipe, rest, names), labels, sim, 1.0 - pipe.policy.block_trust)
 
     # ---- 2. unsupervised target adaptation: no label is read ---------------------------------
-    m5_target = ContextTrustModel(seed=pipe.seed).fit(without_labels(head))
+    from zt_engine.engine.fusion import TailRiskFusion
+
+    head_unlabeled = without_labels(head)
+    m5_target = ContextTrustModel(seed=pipe.seed).fit(head_unlabeled)
+    head_scores = pipe._frame_scores(head)
+    m5_head_s = m5_target.score_columns(m5_target.columns_of(head_unlabeled))
+    head_scores["m5_context"] = FrameScores(m5_head_s.trust, m5_head_s.confidence, m5_head_s.hard_gate, m5_head_s.reasons)
+    head_trust = np.column_stack([head_scores[n].trust for n in MODEL_ORDER])
+    head_conf = np.column_stack([head_scores[n].confidence for n in MODEL_ORDER])
+    target_fusion = TailRiskFusion(
+        tail_mass=pipe.fusion.tail_mass,
+        weights=pipe.fusion.weights,
+        modes=(pipe.fusion.mode or "noisy_or",),
+        fixed_mode=pipe.fusion.mode or "noisy_or",
+        seed=pipe.seed,
+    ).fit(head_trust, head_conf, np.ones(len(head), dtype=bool), np.zeros(len(head), dtype=bool))
     out["unsupervised_target_adapted"] = {}
     for variant, names in VARIANTS.items():
-        head_risk = fused_risk(pipe, head, names, m5_target)
+        head_risk = fused_risk(pipe, head, names, m5_target, target_fusion)
         threshold = float(np.quantile(head_risk[head_risk <= 1.0], 1.0 - target_fpr))
-        out["unsupervised_target_adapted"][variant] = _report(fused_risk(pipe, rest, names, m5_target), labels, sim, threshold)
+        out["unsupervised_target_adapted"][variant] = _report(
+            fused_risk(pipe, rest, names, m5_target, target_fusion), labels, sim, threshold
+        )
 
     # ---- 3. few-shot: labelled target rows fit the weights and the working point -------------
     positive = labels["any_independent_label"]

@@ -39,9 +39,10 @@ models:
     allow_cheat_words: false
     window_size: 50
     hidden_dim: 32
-    epochs: 8
+    epochs: 12
     batch_size: 256
     steps_per_epoch: 150
+    samples_per_epoch: 38400
     lr: 0.001
 
 context:
@@ -50,15 +51,17 @@ context:
   owner_fit_scope: "full_train"
 
 fusion:
-  # Validation-calibrated tail fusion. Each model's risk is mapped onto the tail of its benign
-  # validation distribution (nothing below the top `tail_mass` counts); the product law and the
-  # non-negative log-odds law are both fitted on val and the better one at FPR 1% is kept.
+  # Default `noisy_or` = confidence-weighted geometric survival over benign val CDFs (unsupervised).
+  mode: "noisy_or"
   tail_mass: 0.01
 
 training:
-  # true  = Clean-Baseline: answer-keyed 2010 malicious events are purged from every fit
-  # false = fully unsupervised: no 2010 label is read by any fitter
-  purge_train_malicious: true
+  # false = fully unsupervised default (no 2010 attack labels read by any fitter)
+  # true  = Clean-Baseline comparison (answer-keyed 2010 malicious events purged)
+  purge_train_malicious: false
+
+evaluation:
+  run_ablation_b: true
 
 policy:
   # SA-ZT consequence guard (asset-name agnostic): a read-only access on the subject's own

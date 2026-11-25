@@ -374,9 +374,15 @@ class BehaviorTrustModel(BaseTrustModel):
     # ------------------------------------------------------------------ training
     def fit(
         self, train_data: M3TrainData, *, epochs: int = 5, batch_size: int = 32, lr: float = 1e-3,
-        seed: int = 42, steps_per_epoch: int = 150,
+        seed: int = 42, steps_per_epoch: int = 150, samples_per_epoch: int | None = None,
+        weight_decay: float = 1e-4,
     ) -> BehaviorTrustModel:
-        """Train on random crops of the train partition; fit per-head references (normal events only)."""
+        """Train on random crops of the train partition; fit per-head references (normal events only).
+
+        When `samples_per_epoch` is specified, `steps` scales inversely with `batch_size` so the
+        total training sample budget stays invariant across batch sizes. Uses cosine LR decay and
+        unsupervised internal holdout NLL checkpointing (strictly inside `train_data.df`).
+        """
         df, loss_mask = train_data.df.reset_index(drop=True), np.asarray(train_data.loss_mask, dtype=bool)
         torch.manual_seed(seed)
         np.random.seed(seed)
@@ -392,14 +398,36 @@ class BehaviorTrustModel(BaseTrustModel):
         eligible = np.array([(g, int(pos)) for g, idx in enumerate(groups) for pos in np.flatnonzero(loss_mask[idx])], dtype=np.int64)
         if not len(eligible):
             raise ValueError("no train-eligible event: check the loss mask")
-        optimizer = torch.optim.Adam(self.net.parameters(), lr=lr)
+        steps = max(1, int(round(samples_per_epoch / max(batch_size, 1)))) if samples_per_epoch else steps_per_epoch
+
+        # Fixed internal unlabeled validation crops (strictly from the train partition) for stable checkpointing.
+        val_rng = np.random.RandomState(seed + 10_007)
+        val_batches: list[tuple[dict[str, torch.Tensor], np.ndarray]] = []
+        if epochs >= 2 and len(eligible) >= 16:
+            n_val_crops = min(128, max(16, len(eligible) // 50))
+            val_rows = []
+            for g, pos in eligible[val_rng.randint(0, len(eligible), size=n_val_crops)]:
+                idx = groups[g]
+                start = int(np.clip(pos - CROP_LENGTH + 1, 0, max(len(idx) - CROP_LENGTH, 0)))
+                val_rows.append(idx[start : start + CROP_LENGTH])
+            for s in range(0, len(val_rows), max(batch_size, 32)):
+                chunk = val_rows[s : s + max(batch_size, 32)]
+                pad = np.zeros((len(chunk), max(len(r) for r in chunk)), dtype=bool)
+                for row, idx in enumerate(chunk):
+                    pad[row, : len(idx)] = loss_mask[idx]
+                val_batches.append((self._pad_batch(feats, chunk), pad))
+
+        optimizer = torch.optim.AdamW(self.net.parameters(), lr=lr, weight_decay=weight_decay)
+        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(epochs, 1), eta_min=lr * 0.1)
         rng = np.random.RandomState(seed)
         self.train_log = []
-        self.net.train()
+        best_val = float("inf")
+        best_state: dict[str, torch.Tensor] | None = None
         for epoch in range(epochs):
-            self.net.tau = max(0.3, 1.0 - 0.2 * epoch)
+            self.net.train()
+            self.net.tau = max(0.4, 1.0 - 0.1 * epoch)
             totals = {name: 0.0 for name in HEADS}
-            for _ in range(steps_per_epoch):
+            for _ in range(steps):
                 rows = []
                 for g, pos in eligible[rng.randint(0, len(eligible), size=batch_size)]:
                     idx = groups[g]
@@ -422,7 +450,32 @@ class BehaviorTrustModel(BaseTrustModel):
                 optimizer.step()
                 for name in HEADS:
                     totals[name] += float(losses[name].detach())
-            self.train_log.append({"epoch": epoch + 1, **{f"nll_{name}": totals[name] / steps_per_epoch for name in HEADS}, "tau": self.net.tau})
+            scheduler.step()
+
+            entry = {
+                "epoch": epoch + 1,
+                **{f"nll_{name}": totals[name] / steps for name in HEADS},
+                "tau": self.net.tau,
+                "lr": float(optimizer.param_groups[0]["lr"]),
+            }
+            if val_batches:
+                self.net.eval()
+                v_sum, v_cnt = 0.0, 0.0
+                with torch.inference_mode():
+                    for vb, vpad in val_batches:
+                        _, _, vnll = self._forward(vb)
+                        vuse = vb["valid"] * torch.from_numpy(vpad).to(self.device)
+                        v_sum += float(sum((vnll[name] * vuse).sum() for name in HEADS))
+                        v_cnt += float(vuse.sum())
+                val_nll = v_sum / max(v_cnt, 1.0)
+                entry["train_holdout_nll"] = val_nll
+                if val_nll < best_val:
+                    best_val = val_nll
+                    best_state = {k: v.detach().cpu().clone() for k, v in self.net.state_dict().items()}
+            self.train_log.append(entry)
+
+        if best_state is not None:
+            self.net.load_state_dict({k: v.to(self.device) for k, v in best_state.items()})
         self._fitted_frame = df
         self._fit_references(feats, loss_mask)
         return self

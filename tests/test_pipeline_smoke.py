@@ -102,7 +102,7 @@ def corpus(tmp_path_factory) -> Path:
     config["processed_data"] = {"cert_parquet": "data/processed/cert.parquet", "cert_full_parquet": "data/processed/cert_full.parquet",
                                 "spedia_parquet": "data/processed/spedia.parquet", "vocab_maps_json": "data/processed/vocab_and_maps.json",
                                 "etl_audit_json": "data/processed/etl_audit_report.json"}
-    config["models"]["m3_behavior"].update({"epochs": 2, "batch_size": 8, "steps_per_epoch": 6, "window_size": 8, "hidden_dim": 8})
+    config["models"]["m3_behavior"].update({"epochs": 2, "batch_size": 8, "steps_per_epoch": 6, "samples_per_epoch": None, "window_size": 8, "hidden_dim": 8})
     config["outputs"] = {"dir": "outputs/smoke", "checkpoints_dir": "checkpoints/smoke"}
     config["split"]["unseen_user_ratio"] = 0.2
     (base / "config.yaml").write_text(yaml.safe_dump(config), encoding="utf-8")

@@ -10,14 +10,15 @@ import pandas as pd
 from zt_engine.models.base import BaseTrustModel, FrameScores, normal_event_mask
 
 BASE_TRUST = 0.95
-BASE_CONFIDENCE = 0.8
+IDLE_CONFIDENCE = 0.25  # routine active-LDAP event with no auth/session anomaly (avoids diluting M3/M5)
+ALERT_CONFIDENCE = 0.90  # high epistemic confidence when identity/auth anomaly evidence is present
 ABSENT_ONE_MONTH_TRUST = 0.4  # residual activity in the month right after leaving is common
 RARE_MISMATCH_TRUST = 0.3
 COMMON_MISMATCH_TRUST = 0.7
 COMMON_MISMATCH_RATE = 0.05
 LOGIN_FAIL_TRUST = 0.3
 DEPARTED_STREAK_GATE = 2  # >= 2 consecutive roster-less months -> departed account still active
-UNKNOWN_ROLE_CONFIDENCE = 0.5
+UNKNOWN_ROLE_CONFIDENCE = 0.15
 KNOWN_ROLES = frozenset({"ITAdmin", "Sup", "Engineer", "LineWorker", "FieldOps", "Other"})
 
 
@@ -55,7 +56,9 @@ class IdentityTrustModel(BaseTrustModel):
         trust = np.where(inactive & (streak < DEPARTED_STREAK_GATE), np.minimum(trust, ABSENT_ONE_MONTH_TRUST), trust)
         trust = np.where(mismatch, np.minimum(trust, np.where(rate >= COMMON_MISMATCH_RATE, COMMON_MISMATCH_TRUST, RARE_MISMATCH_TRUST)), trust)
         trust = np.where(login_fail, np.minimum(trust, LOGIN_FAIL_TRUST), trust)
-        confidence = np.where(np.isin(role, list(KNOWN_ROLES)), BASE_CONFIDENCE, UNKNOWN_ROLE_CONFIDENCE)
+        anomaly = inactive | mismatch | login_fail
+        base_conf = np.where(np.isin(role, list(KNOWN_ROLES)), IDLE_CONFIDENCE, UNKNOWN_ROLE_CONFIDENCE)
+        confidence = np.where(anomaly, ALERT_CONFIDENCE, base_conf)
 
         scores = FrameScores(
             trust=trust, confidence=confidence, hard_gate=inactive & (streak >= DEPARTED_STREAK_GATE), reasons=[[] for _ in range(n)]

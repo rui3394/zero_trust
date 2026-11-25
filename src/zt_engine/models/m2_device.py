@@ -1,4 +1,4 @@
-"""M2: Device trust model (CERT terminal registration + removable-media baseline, SPEDIA Wazuh level)."""
+"""M2: Pure device trust model (CERT removable-media baseline & .exe risk; SPEDIA Wazuh level)."""
 
 from __future__ import annotations
 
@@ -9,30 +9,31 @@ import pandas as pd
 
 from zt_engine.models.base import BaseTrustModel, FrameScores, normal_event_mask
 
-TELEMETRY_CONFIDENCE = 0.9
-NO_TELEMETRY_CONFIDENCE = 0.6
-UNKNOWN_USER_CONFIDENCE = 0.6
+TELEMETRY_CONFIDENCE = 0.90  # active device anomaly / Wazuh alert evidence
+ROUTINE_USB_CONFIDENCE = 0.45  # routine daytime USB on own terminal
+NO_TELEMETRY_CONFIDENCE = 0.15  # no device/EDR telemetry on this event (subjective-logic low certainty)
+UNKNOWN_USER_CONFIDENCE = 0.60
 HIGH_ALERT = 0.8
 CRITICAL_ALERT_GATE = 1.0  # Wazuh level 12 (max severity) -> revoke in-flight sessions
 
 ROUTINE_USB_EVENTS = 20  # a user with this many train USB events is a habitual USB user
 TRUST_ROUTINE = 0.95
-TRUST_OFF_HOURS = 0.60  # removable media mounted outside the working hours
-TRUST_UNUSUAL_USER = 0.45  # a user who never used removable media during training starts to
-TRUST_FOREIGN_HOST = 0.40  # removable media mounted on a terminal that is not the subject's own
-TRUST_EXE_WRITE = 0.20  # an executable written to removable media
-TRUST_FOREIGN_TERMINAL = 0.70  # the terminal is somebody else's dedicated machine
-TRUST_SHARED_TERMINAL = 0.85  # shared / established terminal that is not the subject's own
+TRUST_OFF_HOURS = 0.35  # removable media mounted outside working hours (catches S1 even for habitual USB users)
+TRUST_UNUSUAL_USER = 0.45  # a user who rarely/never used removable media during training starts to
+TRUST_FOREIGN_HOST = 0.30  # removable media mounted on a terminal that is not the subject's own
+TRUST_EXE_WRITE = 0.15  # an executable written to removable media
 
 
 class DeviceTrustModel(BaseTrustModel):
-    """Evaluates terminal/host integrity independently from M3 behavior prediction.
+    """Evaluates terminal/peripheral integrity strictly via device channels (independent of M5).
 
-    This is the only model allowed to read the device alert channel.
+    This is the only model allowed to read the device alert channel:
     * SPEDIA: `device_alert_level` is the normalized Wazuh level.
-    * CERT: a routine removable-media mount is *not* an alert. Trust is judged against a
-      per-user usage baseline fitted on the train split (is this a habitual USB user?) and
-      against device registration (is the terminal the subject's own?).
+    * CERT: pure removable-media telemetry (per-user USB habit baseline, off-hours mount,
+      USB mounted on a non-own terminal, and `.exe` written to removable media). General
+      non-USB terminal ownership stays in M5 (`ContextTrustModel`) to prevent redundant modeling.
+      When no device telemetry is present, epistemic confidence stays low (`0.15`) so M2 never
+      dilutes M3/M4/M5 during fusion.
     """
 
     model_name: str = "m2_device"
@@ -72,28 +73,22 @@ class DeviceTrustModel(BaseTrustModel):
             for u, r in zip(user, role)
         ])
         off_hours, host, exe = c["is_off_hours"], c["host_class"], c["removable_exe_write"]
-        foreign = host != 1
+        # Only count foreign-host USB when host ownership is known and not own (0=unknown, 1=own).
+        foreign = (host != 1) & (host != 0)
         trust = np.where(routine, TRUST_ROUTINE, TRUST_UNUSUAL_USER)
         trust = np.where(off_hours, np.minimum(trust, TRUST_OFF_HOURS), trust)
         trust = np.where(foreign, np.minimum(trust, TRUST_FOREIGN_HOST), trust)
         trust = np.where(exe, TRUST_EXE_WRITE, trust)
-        return trust, np.where(known, TELEMETRY_CONFIDENCE, UNKNOWN_USER_CONFIDENCE), [~routine, off_hours, foreign, exe]
+        anomalous = (~routine) | off_hours | foreign | exe
+        conf = np.where(anomalous, np.where(known, TELEMETRY_CONFIDENCE, UNKNOWN_USER_CONFIDENCE), ROUTINE_USB_CONFIDENCE)
+        return trust, conf, [~routine, off_hours, foreign, exe]
 
     def score_columns(self, c: Mapping[str, np.ndarray]) -> FrameScores:
         n = len(c["subject_id"])
-        alert, host = c["device_alert_level"], c["host_class"]
+        alert = c["device_alert_level"]
         reasons: list[list[str]] = [[] for _ in range(n)]
 
-        # Device registration: a terminal that is not the subject's own is less trusted, the most
-        # for a dedicated machine that belongs to somebody else.
         trust = np.full(n, TRUST_ROUTINE)
-        trust[host == 4] = TRUST_SHARED_TERMINAL
-        trust[host == 3] = TRUST_FOREIGN_TERMINAL
-        for i in np.flatnonzero(host == 3):
-            reasons[i].append("m2_somebody_elses_terminal")
-        for i in np.flatnonzero(host == 4):
-            reasons[i].append("m2_shared_terminal")
-
         wazuh = alert > 0  # SPEDIA: the normalized Wazuh level is the device signal
         trust[wazuh] = 1.0 - alert[wazuh]
         confidence = np.where(wazuh, TELEMETRY_CONFIDENCE, NO_TELEMETRY_CONFIDENCE)

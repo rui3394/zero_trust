@@ -84,7 +84,7 @@
 | `is_own_host` | bool | `pc == dedicated_owner_pc[user]`（由历史主登录推断） | 当前用户在该主机历史常规活跃占比是否为主属主 |
 | `asset_id` | str | 由 `(所属域 + 文件后缀 + decoy_flag)` 聚类的共享逻辑资产 $d_1 \sim d_K$ | 由 `(Path 目录前缀 / Url 站点域 / 邮件目标域)` 聚类的逻辑资产 $d_j$ |
 | `asset_sensitivity` | enum(1–3) | $c_1$（三级：`R&D` 核心文档 + `decoy_file`）/ $c_2$（二级：`Manufacturing`）/ $c_3$（一级：运维公共） | $c_1$（三级：`/etc/*` 关键配置、`/var/www/html/auth.db`、`/home/*/flag.txt`）/ $c_2$（二级：业务文档与内部应用）/ $c_3$（一级：普通外部浏览与系统常规态） |
-| `action_canonical` | enum(8类) | `Logon` / `Logoff` / `File_Read` (`File Open`) / `File_Write` (`File Write`) / `Device_Conn` / `Device_Disc` | 统一归并 `Action`：`Login`/`Logoff`/`Login_Fail`、`File_Read` (`File accessed`)、`File_Write` (`File modified/added/deleted`)、`Cmd_Exec`、`Net_Access` (`URL/Email`)、`Device_Conn/Disc` |
+| `action_canonical` | enum(8类) | 统一 8 类契约（见 `schema.py::ActionCanonical`）：`Logon` / `Logoff` / `Login_Fail` / `File_Read` (`File Open`) / `File_Write` (`File Write`) / `Cmd_Exec` / `Net_Access` / `Device_Event`（`Device_Conn`/`Device_Disc` 归入 `Device_Event`，挂载态由派生列 `usb_mounted` 跟踪） | 同左 8 类契约：`Logon`/`Logoff`/`Login_Fail`、`File_Read` (`File accessed`)、`File_Write` (`File modified/added/deleted`)、`Cmd_Exec`、`Net_Access` (`URL/Email`)、`Device_Event` |
 | `exfil_channel_flag` | bool | `to_removable_media == True` | `Command in {nc, scp, ftp}` 或 `Email` 外部收件人/`Attachments > 0` |
 | `device_alert_level` | float(0–1) | 基础特征由 `device.csv` USB 状态 + 异常 `.exe` 映射（模型②独立用 `TON_IoT`） | **原生支持**：由 Wazuh `Level`（3.0–12.0）与 `Login Failed` 频率平滑归一化 |
 | `cross_domain_flag` | bool | `subject_domain != target_host_or_asset_domain` | 外部/普通主机用户访问 `servidor-interno` 或敏感系统目录 |

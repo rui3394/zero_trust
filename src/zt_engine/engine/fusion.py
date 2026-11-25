@@ -120,12 +120,14 @@ class TailRiskFusion:
         tail_mass: float = 0.01,
         weights: Mapping[str, float] | None = None,
         modes: tuple[str, ...] = FUSION_MODES,
+        fixed_mode: str | None = None,
         seed: int = 42,
     ) -> None:
         self.names = tuple(names)
         self.tail_mass = float(tail_mass)
         self.weights = {**DEFAULT_WEIGHTS, **(weights or {})}
         self.modes = tuple(modes)
+        self.fixed_mode = fixed_mode
         self.seed = seed
         self.mode: str | None = None
         self.comparison: dict[str, dict[str, float]] = {}
@@ -161,7 +163,7 @@ class TailRiskFusion:
             # strict improvement only; ties keep the earlier (simpler) law, the mean being first
             if score > best + 1e-9:
                 best_mode, best = mode, score
-        self.mode = best_mode or self.modes[0]
+        self.mode = self.fixed_mode if self.fixed_mode is not None else (best_mode or self.modes[0])
         return self
 
     def _fit_logistic(self, trust: np.ndarray, confidence: np.ndarray, labels: np.ndarray) -> tuple[np.ndarray, float]:
@@ -189,9 +191,14 @@ class TailRiskFusion:
             raise RuntimeError("not fitted")
         keep = [i for i, name in enumerate(self.names) if name not in drop]
         trust, confidence, benign, labels = self._fit_data
-        return TailRiskFusion(names=tuple(self.names[i] for i in keep), tail_mass=self.tail_mass, weights=self.weights, modes=(self.mode,), seed=self.seed).fit(
-            trust[:, keep], confidence[:, keep], benign, labels
-        )
+        return TailRiskFusion(
+            names=tuple(self.names[i] for i in keep),
+            tail_mass=self.tail_mass,
+            weights=self.weights,
+            modes=(self.mode,),
+            fixed_mode=self.mode,
+            seed=self.seed,
+        ).fit(trust[:, keep], confidence[:, keep], benign, labels)
 
     # ------------------------------------------------------------------ transform
     def tail_probability(self, trust: np.ndarray) -> np.ndarray:
@@ -218,11 +225,14 @@ class TailRiskFusion:
         p = self.tail_probability(trust)
         tie = TIE_BREAK * (1.0 - trust.mean(axis=1))
         if mode == "noisy_or":
-            # Noisy-OR over the benign tail probabilities, in log space: every model votes with the
-            # probability that benign traffic is at least this extreme, so one extreme model pulls
-            # the trust down on its own instead of being averaged away. The geometric mean keeps the
-            # score well scaled (a plain product underflows: 1 - 1e-20 is exactly 1.0 in float64).
-            return np.exp(np.log(np.clip(p, PROBABILITY_FLOOR, 1.0)).mean(axis=1)) - tie
+            # Confidence-weighted geometric mean of benign survival probabilities (log-space
+            # Noisy-OR): strictly unsupervised (benign val CDFs only), honours Subjective Logic
+            # epistemic confidence `C_m` so idle models do not dilute active alarms, and prevents
+            # a single extreme survival probability from being averaged away.
+            w = np.array([self.weights[name] for name in self.names], dtype=np.float64)
+            wc = w[None, :] * np.asarray(confidence, dtype=np.float64)
+            denom = np.maximum(wc.sum(axis=1), 1e-12)
+            return np.exp((wc * np.log(np.clip(p, PROBABILITY_FLOOR, 1.0))).sum(axis=1) / denom) - tie
         if mode == "mean_tail":
             return np.clip(1.0 - self.tail_risk(trust, confidence).mean(axis=1) - tie, 0.0, 1.0)
         if mode == "product":

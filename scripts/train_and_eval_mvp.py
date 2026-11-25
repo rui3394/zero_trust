@@ -23,6 +23,11 @@ def parse_args() -> argparse.Namespace:
         help="Path to YAML configuration file (paths inside are relative to --base-dir).",
     )
     parser.add_argument("--base-dir", type=Path, default=ROOT, help="Project root the config paths resolve against.")
+    parser.add_argument(
+        "--skip-ablation-b",
+        action="store_true",
+        help="Skip the secondary purge=true/false refit (Ablation B) for faster local iteration.",
+    )
     return parser.parse_args()
 
 
@@ -30,7 +35,7 @@ def main() -> None:
     args = parse_args()
     config = load_config(args.config)
     print(f"[train_and_eval_mvp] Config: {args.config} | device: {config['project'].get('device', 'auto')}")
-    results = run_mvp(args.config, base_dir=args.base_dir)
+    results = run_mvp(args.config, base_dir=args.base_dir, skip_ablation_b=args.skip_ablation_b)
     print(json.dumps({k: v for k, v in results.items() if k not in ("m3_feature_columns", "fusion_input_columns")}, ensure_ascii=False, indent=2, default=str))
 
 

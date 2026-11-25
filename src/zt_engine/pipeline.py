@@ -79,6 +79,7 @@ def prepare_cert(df: pd.DataFrame, config: dict[str, Any], *, topology_source: p
     """
     split_cfg = config["split"]
     seed = int(config["project"].get("seed", 42))
+    set_purge_train_malicious(bool(config.get("training", {}).get("purge_train_malicious", False)))
     df = df.reset_index(drop=True)
     test_end = pd.Timestamp(split_cfg["test"][1]) + pd.Timedelta(days=1)
     dropped = int((df["timestamp"] >= test_end).sum())
@@ -143,7 +144,7 @@ class TrustPipeline:
             "m5_context": ContextTrustModel(seed=self.seed),
         }
         training = config.get("training", {})
-        self.purge_train_malicious = set_purge_train_malicious(training.get("purge_train_malicious", True))
+        self.purge_train_malicious = set_purge_train_malicious(training.get("purge_train_malicious", False))
         self.own_host_readonly_step_up = bool(config.get("policy", {}).get("own_host_readonly_step_up", True))
         self.policy = SAZTPolicyEngine(own_host_readonly_step_up=self.own_host_readonly_step_up)
         self.enabled_gates: tuple[str, ...] = ALL_HARD_GATES
@@ -151,7 +152,11 @@ class TrustPipeline:
         self.gate_val_rates: dict[str, float] = {}
         self.thresholds: dict[str, float] = {}
         fusion_cfg = config.get("fusion", {})
-        self.fusion = TailRiskFusion(tail_mass=float(fusion_cfg.get("tail_mass", 0.01)), seed=self.seed)
+        self.fusion = TailRiskFusion(
+            tail_mass=float(fusion_cfg.get("tail_mass", 0.01)),
+            fixed_mode=fusion_cfg.get("mode"),
+            seed=self.seed,
+        )
         self._ctx_scored: pd.DataFrame | None = None
         self._ctx_frame: pd.DataFrame | None = None  # the scored stream (independent of M3.fit)
         self.fit_seconds: float = 0.0
@@ -179,6 +184,7 @@ class TrustPipeline:
             lr=float(m3_cfg.get("lr", 1e-3)),
             seed=self.seed,
             steps_per_epoch=int(m3_cfg.get("steps_per_epoch", 60)),
+            samples_per_epoch=m3_cfg.get("samples_per_epoch"),
         )
         self._ctx_frame, self._ctx_scored = prepared.ctx, None
         val_scored = self.score_trust(prepared.splits.val, reuse_ctx=True)
@@ -205,7 +211,11 @@ class TrustPipeline:
         self.enabled_gates = tuple(enabled)
         # Fusion law: calibrated on the benign validation tails; the labels only decide between
         # the product law and the non-negative log-odds law (never more than one weight per model).
-        self.fusion = TailRiskFusion(tail_mass=self.fusion.tail_mass, seed=self.seed).fit(
+        self.fusion = TailRiskFusion(
+            tail_mass=self.fusion.tail_mass,
+            fixed_mode=self.fusion.fixed_mode,
+            seed=self.seed,
+        ).fit(
             self._model_matrix(val, TRUST_COLUMNS), self._model_matrix(val, CONF_COLUMNS), benign,
             val["eval_is_malicious_event"].to_numpy(dtype=bool),  # same positives as the evaluation
         )
@@ -755,13 +765,15 @@ def ckpt_dir_check(base: Path, config: dict[str, Any]) -> Path:
     return base / config["outputs"]["checkpoints_dir"] / "trust_pipeline.pt"
 
 
-def run_mvp(config_path: str | Path, *, base_dir: str | Path = ".") -> dict[str, Any]:
+def run_mvp(config_path: str | Path, *, base_dir: str | Path = ".", skip_ablation_b: bool = False) -> dict[str, Any]:
     """Train + evaluate on the CERT subset, then zero-shot transfer to SPEDIA; write JSON/MD reports."""
     from zt_engine.etl.build_parquet import load_canonical
 
     base = Path(base_dir)
     started = time.perf_counter()
     config = load_config(base / config_path if not Path(config_path).is_absolute() else config_path)
+    primary_purge = bool(config.get("training", {}).get("purge_train_malicious", False))
+    do_ablation_b = bool(config.get("evaluation", {}).get("run_ablation_b", True)) and not skip_ablation_b
     proc, out_cfg = config["processed_data"], config["outputs"]
     vocab_path = base / proc["vocab_maps_json"]
     cert = load_canonical(base / proc["cert_parquet"], vocab_path)
@@ -782,21 +794,32 @@ def run_mvp(config_path: str | Path, *, base_dir: str | Path = ".") -> dict[str,
     spedia_scored = pipe.score_spedia(spedia)
     spedia_seconds = time.perf_counter() - spedia_started
     results["zero_shot_cert_to_spedia"] = evaluate_zero_shot(pipe, spedia_scored)
-    # Table B: refit everything with the 2010 answer keys closed (fully unsupervised).
-    try:
-        if resume:
-            raise RuntimeError("skipped in resume mode")
-        unsup_config = {**config, "training": {**config.get("training", {}), "purge_train_malicious": False}}
-        unsup_prepared = prepare_cert(cert, unsup_config, topology_source=topology)
-        unsup = TrustPipeline(unsup_config).fit(unsup_prepared)
+    # Table B: compare fully unsupervised (purge=False) vs Clean-Baseline (purge=True).
+    primary_summary = purge_summary(
+        results["test"], results["test_false_block_rates"],
+        results["test_policy_guard_off"], results["false_block_rates_guard_off"],
+    )
+    if do_ablation_b and not resume:
+        try:
+            alt_purge = not primary_purge
+            alt_config = {**config, "training": {**config.get("training", {}), "purge_train_malicious": alt_purge}}
+            alt_prepared = prepare_cert(cert, alt_config, topology_source=topology)
+            alt_pipe = TrustPipeline(alt_config).fit(alt_prepared)
+            alt_summary = purge_summary(*test_only(alt_pipe, alt_prepared))
+            results["ablation_b_purge_train_malicious"] = {
+                "primary_purge_train_malicious": primary_purge,
+                "true_clean_baseline": primary_summary if primary_purge else alt_summary,
+                "false_fully_unsupervised": alt_summary if primary_purge else primary_summary,
+            }
+        finally:
+            set_purge_train_malicious(primary_purge)
+    else:
         results["ablation_b_purge_train_malicious"] = {
-            "true_clean_baseline": purge_summary(
-                results["test"], results["test_false_block_rates"],
-                results["test_policy_guard_off"], results["false_block_rates_guard_off"]),
-            "false_fully_unsupervised": purge_summary(*test_only(unsup, unsup_prepared)),
+            "skipped": True,
+            "primary_purge_train_malicious": primary_purge,
+            "true_clean_baseline": primary_summary if primary_purge else None,
+            "false_fully_unsupervised": None if primary_purge else primary_summary,
         }
-    finally:
-        set_purge_train_malicious(True)
     del cert, topology
     results["latency"] = {
         **measure_latency(pipe, prepared),
@@ -937,14 +960,20 @@ def render_summary_md(results: dict[str, Any]) -> str:
         f"{_pct(fbo['benign_itadmin_cross_host_logon']['false_block_rate'])} | {_pct(fbo['benign_decoy_file_hit']['false_block_rate'])} |",
         "",
         "## Ablation B: are the 2010 answer keys purged from training? (CERT test)", "",
-        "| Setting | ROC-AUC | PR-AUC | R@0.1% | R@1% | Recall @op (guard on / off) |",
-        "| --- | --- | --- | --- | --- | --- |",
-        f"| purge = true (clean-baseline) | {purge_b['true_clean_baseline']['roc_auc']:.4f} | {purge_b['true_clean_baseline']['pr_auc']:.4f} | "
-        f"{_pct(purge_b['true_clean_baseline']['recall_at_fpr_0.001'])} | {_pct(purge_b['true_clean_baseline']['recall_at_fpr_0.01'])} | "
-        f"{_pct(purge_b['true_clean_baseline']['operating_point_guard_on']['recall'])} / {_pct(purge_b['true_clean_baseline']['operating_point_guard_off']['recall'])} |",
-        f"| purge = false (fully unsupervised) | {purge_b['false_fully_unsupervised']['roc_auc']:.4f} | {purge_b['false_fully_unsupervised']['pr_auc']:.4f} | "
-        f"{_pct(purge_b['false_fully_unsupervised']['recall_at_fpr_0.001'])} | {_pct(purge_b['false_fully_unsupervised']['recall_at_fpr_0.01'])} | "
-        f"{_pct(purge_b['false_fully_unsupervised']['operating_point_guard_on']['recall'])} / {_pct(purge_b['false_fully_unsupervised']['operating_point_guard_off']['recall'])} |",
+        *(
+            [
+                "| Setting | ROC-AUC | PR-AUC | R@0.1% | R@1% | Recall @op (guard on / off) |",
+                "| --- | --- | --- | --- | --- | --- |",
+                f"| purge = true (clean-baseline) | {purge_b['true_clean_baseline']['roc_auc']:.4f} | {purge_b['true_clean_baseline']['pr_auc']:.4f} | "
+                f"{_pct(purge_b['true_clean_baseline']['recall_at_fpr_0.001'])} | {_pct(purge_b['true_clean_baseline']['recall_at_fpr_0.01'])} | "
+                f"{_pct(purge_b['true_clean_baseline']['operating_point_guard_on']['recall'])} / {_pct(purge_b['true_clean_baseline']['operating_point_guard_off']['recall'])} |",
+                f"| purge = false (fully unsupervised) | {purge_b['false_fully_unsupervised']['roc_auc']:.4f} | {purge_b['false_fully_unsupervised']['pr_auc']:.4f} | "
+                f"{_pct(purge_b['false_fully_unsupervised']['recall_at_fpr_0.001'])} | {_pct(purge_b['false_fully_unsupervised']['recall_at_fpr_0.01'])} | "
+                f"{_pct(purge_b['false_fully_unsupervised']['operating_point_guard_on']['recall'])} / {_pct(purge_b['false_fully_unsupervised']['operating_point_guard_off']['recall'])} |",
+            ]
+            if not purge_b.get("skipped") and purge_b.get("true_clean_baseline") and purge_b.get("false_fully_unsupervised")
+            else [f"_Skipped (`--skip-ablation-b` or `evaluation.run_ablation_b: false`); primary run used `purge_train_malicious={purge_b.get('primary_purge_train_malicious')}`._"]
+        ),
         *_ablation_table("Ablation C: SPEDIA without M2 (zero Wazuh input), independent labels", abl_c["without_m2"], abl_c["definition"]),
         *_ablation_table("Ablation C: SPEDIA full M1..M5, the same independent labels", abl_c["full_m1_to_m5"]),
         *_ablation_table("Ablation C: SPEDIA M3 alone, the same independent labels", abl_c["m3_alone"]),

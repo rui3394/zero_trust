@@ -368,13 +368,16 @@ def test_real_data_split_boundaries_and_owner_purity() -> None:
     book = vocab()
     users, hosts = book["datasets"]["cert_r52"]["subject_id"], book["datasets"]["cert_r52"]["host_id"]
     unseen_codes = {users.index(u) for u in splits.unseen_users}
-    rows = table[
+    purge = bool(config.get("training", {}).get("purge_train_malicious", False))
+    mask = (
         (table["timestamp"] >= "2010-01-01") & (table["timestamp"] < "2010-11-01")
         & (table["action_canonical"] == book["enums"]["action_canonical"].index("Logon"))
         & (table["subject_role_tier"] != book["enums"]["subject_role_tier"].index("ITAdmin"))
         & ~table["subject_id"].isin(unseen_codes)
-        & ~table["eval_is_malicious_event"]
-    ]
+    )
+    if purge:
+        mask &= ~table["eval_is_malicious_event"]
+    rows = table[mask]
     counts = rows.groupby(["host_id", "subject_id"]).size().rename("n").reset_index()
     counts["share"] = counts["n"] / counts.groupby("host_id")["n"].transform("sum")
     top = counts[counts["share"] >= 0.60].sort_values(["share", "n"], ascending=False).drop_duplicates("host_id")
@@ -670,7 +673,7 @@ def _small_config() -> dict:
     from zt_engine.pipeline import load_config
 
     config = json.loads(json.dumps(load_config(ROOT / "configs" / "mvp_local_cpu.yaml")))
-    config["models"]["m3_behavior"].update({"epochs": 1, "batch_size": 16, "window_size": 8, "hidden_dim": 8})
+    config["models"]["m3_behavior"].update({"epochs": 1, "batch_size": 16, "steps_per_epoch": 8, "samples_per_epoch": None, "window_size": 8, "hidden_dim": 8})
     return config
 
 
@@ -875,8 +878,59 @@ def test_online_single_request_path_matches_the_batch_path() -> None:
     past = ctx[(ctx["subject_id"].astype(str) == subject) & (ctx["timestamp"] < first["timestamp"])]
     scorer = OnlineScorer(pipe)
     scorer.replay(past)
-    live = scorer.submit(first)
+    # `learn=False` scores identically without mutating the subject's cached state.
+    probe = scorer.submit(first, learn=False)
+    live = scorer.submit(first, learn=True)
+    assert abs(probe["fused"].trust_score - live["fused"].trust_score) < 1e-12
     assert abs(live["fused"].trust_score - float(scored.loc[first.name, "trust_fused"])) < 1e-5
+
+
+def test_m2_is_pure_device_channel_and_idle_confidences_are_low() -> None:
+    """M2 must not penalize general host_class on non-USB events; M1/M2 stay low-confidence when idle."""
+    from zt_engine.models.m1_identity import IdentityTrustModel
+    from zt_engine.models.m2_device import DeviceTrustModel
+
+    train = pd.DataFrame(
+        {
+            "subject_id": ["U1"] * 25 + ["U2"] * 25,
+            "subject_role_tier": ["Engineer"] * 50,
+            "action_canonical": ["Logon"] * 50,
+            "subject_ldap_active": [True] * 50,
+            "session_user_mismatch": [False] * 50,
+            "usb_mounted": [True] * 25 + [False] * 25,
+            "device_alert_level": [0.0] * 50,
+            "host_class": [1] * 50,
+            "is_off_hours": [False] * 50,
+            "removable_exe_write": [False] * 50,
+        }
+    )
+    m1 = IdentityTrustModel().fit(train)
+    m2 = DeviceTrustModel().fit(train)
+    probe = pd.DataFrame(
+        {
+            "subject_id": ["U1", "U1", "U1", "U2", "U1"],
+            "subject_role_tier": ["Engineer"] * 5,
+            "action_canonical": ["File_Read", "File_Read", "Device_Event", "Device_Event", "Cmd_Exec"],
+            "subject_ldap_active": [True, True, True, True, True],
+            "ldap_absent_streak": [0, 0, 0, 0, 0],
+            "session_user_mismatch": [False, False, False, False, True],
+            "usb_mounted": [False, False, True, True, False],
+            "device_alert_level": [0.0, 0.0, 0.0, 0.0, 0.9],
+            "host_class": [1, 3, 1, 1, 1],
+            "is_off_hours": [False, False, True, False, False],
+            "removable_exe_write": [False, False, False, False, False],
+        }
+    )
+    s1 = m1.score_frame(probe)
+    s2 = m2.score_frame(probe)
+    # Row 0 (own) vs Row 1 (host_class=3, no USB, no Wazuh): M2 must treat both identically with low confidence.
+    assert s2.trust[0] == pytest.approx(s2.trust[1]) and s2.confidence[1] <= 0.25
+    # Idle M1 stays low-confidence; anomalous M1 (row 4 mismatch) raises confidence to 0.90.
+    assert s1.confidence[0] <= 0.30 and s1.confidence[4] >= 0.85
+    # Off-hours USB by habitual user (row 2), unusual USB user (row 3), and Wazuh alert (row 4) are high-confidence risks.
+    assert s2.trust[2] <= 0.40 and s2.confidence[2] >= 0.85
+    assert s2.trust[3] <= 0.50 and s2.confidence[3] >= 0.85
+    assert s2.trust[4] == pytest.approx(0.10) and s2.confidence[4] >= 0.85
 
 
 def test_hard_gate_row_function_matches_the_vectorized_rules() -> None:
