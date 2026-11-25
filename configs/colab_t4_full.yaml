@@ -13,6 +13,7 @@ raw_data:
 processed_data:
   # Google Drive placeholder example: "/content/drive/MyDrive/zero_trust/data/processed/cert_r52_canonical.parquet"
   cert_parquet: "data/processed/cert_r52_canonical.parquet"
+  cert_full_parquet: "data/processed/cert_r52_canonical.parquet"
   # Google Drive placeholder example: "/content/drive/MyDrive/zero_trust/data/processed/spedia_canonical.parquet"
   spedia_parquet: "data/processed/spedia_canonical.parquet"
   vocab_maps_json: "data/processed/vocab_and_maps.json"
@@ -46,6 +47,16 @@ context:
   # `full_train`: fit host ownership on the train-period rows of the full CERT stream
   # (Jan-Oct 2010, ITAdmin and held-out users excluded). `subset_train`: evaluated subset only.
   owner_fit_scope: "full_train"
+
+training:
+  # true  = Clean-Baseline: answer-keyed 2010 malicious events are purged from every fit
+  # false = fully unsupervised: no 2010 label is read by any fitter
+  purge_train_malicious: true
+
+policy:
+  # SA-ZT consequence guard (asset-name agnostic): a read-only access on the subject's own
+  # terminal with no export channel is answered with step-up auth, not a session kill.
+  own_host_readonly_step_up: true
 
 hard_gates:
   # A gate is kept only if its benign rate on the val split stays under this budget.

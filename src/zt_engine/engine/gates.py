@@ -76,8 +76,15 @@ def compute_hard_gates(
 
     # Applied in increasing specificity: when two rules overlap, the more specific one names
     # the gate (e.g. "supervisor's host" over the generic "c1 export off-hours").
-    apply(GATE_DEPARTED, frame_scores["m1_identity"].hard_gate)
-    apply(GATE_CRITICAL_DEVICE, frame_scores["m2_device"].hard_gate)
+    n = len(df)
+
+    def model_gate(name: str) -> np.ndarray:
+        # A model that is not part of the run (e.g. M2 in the zero-Wazuh ablation) gates nothing.
+        score = frame_scores.get(name)
+        return np.asarray(score.hard_gate, dtype=bool) if score is not None else np.zeros(n, dtype=bool)
+
+    apply(GATE_DEPARTED, model_gate("m1_identity"))
+    apply(GATE_CRITICAL_DEVICE, model_gate("m2_device"))
     apply(GATE_FOREIGN_HOST, non_admin & (host_class == 3) & data_action)
     apply(GATE_ADMIN_C1_EXPORT, admin & (df["asset_sensitivity"].to_numpy() == 1) & write_or_mount & off_hours)
     apply(GATE_ADMIN_SUP_HOST, admin & sup_host & write_or_mount & off_hours)

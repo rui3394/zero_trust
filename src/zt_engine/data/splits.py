@@ -8,6 +8,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from zt_engine.models.base import normal_event_mask
 from zt_engine.schema import GRAPH_CONTEXT_FIELDS, RoleTier
 
 LOGON_ACTIONS = frozenset({"Logon"})
@@ -69,14 +70,6 @@ class DatasetSplits:
     test: pd.DataFrame
     unseen_users_test: pd.DataFrame
     unseen_users: frozenset[str] = field(default_factory=frozenset)
-
-
-def _normal_event_mask(df: pd.DataFrame) -> np.ndarray:
-    """Events usable for baseline fitting: drop answer-keyed malicious events when labels exist."""
-    mask = np.ones(len(df), dtype=bool)
-    if "eval_is_malicious_event" in df:
-        mask &= ~df["eval_is_malicious_event"].to_numpy(dtype=bool)
-    return mask
 
 
 def select_unseen_users(roles: pd.Series, *, ratio: float, seed: int) -> frozenset[str]:
@@ -150,7 +143,7 @@ def fit_dedicated_owner_pc(train_df: pd.DataFrame, *, threshold: float = 0.60) -
         raise ValueError("dedicated_owner_pc may only be fitted on the train partition")
     logons = train_df[train_df["action_canonical"].isin(LOGON_ACTIONS)]
     logons = logons[logons["subject_role_tier"] != RoleTier.IT_ADMIN.value]
-    logons = logons[_normal_event_mask(logons)]
+    logons = logons[normal_event_mask(logons)]
     counts = logons.groupby(["host_id", "subject_id"], observed=True).size().rename("n").reset_index()
     counts["share"] = counts["n"] / counts.groupby("host_id", observed=True)["n"].transform("sum")
     top = counts.sort_values(["share", "n"], ascending=False).drop_duplicates("host_id")
@@ -164,7 +157,7 @@ def fit_host_domain_map(train_df: pd.DataFrame, owner_pc_map: dict[str, str]) ->
         train_df["host_id"].astype(str).isin(owner_pc_map)
         & (train_df["subject_role_tier"] != RoleTier.IT_ADMIN.value)
     ]
-    rows = rows[_normal_event_mask(rows)]
+    rows = rows[normal_event_mask(rows)]
     counts = rows.groupby(["host_id", "subject_domain"], observed=True).size().rename("n").reset_index()
     top = counts.sort_values("n", ascending=False).drop_duplicates("host_id")
     return dict(zip(top["host_id"].astype(str), top["subject_domain"].astype(str)))
@@ -331,7 +324,8 @@ def _causal_host_relations(df: pd.DataFrame) -> dict[str, np.ndarray]:
         for k in range(len(actors)):
             idx = pos[inv == k]
             # actor events inside the trailing window (positions p - window < q < p)
-            inside = np.searchsorted(idx, pos, "left") - np.searchsorted(idx, np.maximum(pos - HOST_TRAILING_WINDOW, a), "right")
+            # actor events q with pos - window <= q < pos (idx >= a, so the lower bound is exact)
+            inside = np.searchsorted(idx, pos, "left") - np.searchsorted(idx, pos - HOST_TRAILING_WINDOW, "left")
             shares[k] = inside / np.maximum(total, 1)
             cum[inv == k] = np.arange(len(idx))
         rows = order[a:b]

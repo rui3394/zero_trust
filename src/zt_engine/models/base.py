@@ -53,8 +53,26 @@ class FrameScores:
             self.reasons[i].append(reason)
 
 
+# `training.purge_train_malicious` (True = Clean-Baseline semi-supervised fitting, False = fully
+# unsupervised: the 2010 answer keys are never opened). Set once per pipeline via its config.
+PURGE_TRAIN_MALICIOUS: bool = True
+
+
+def set_purge_train_malicious(enabled: bool) -> bool:
+    """Single explicit switch shared by every train-time fitter (splits and models)."""
+    global PURGE_TRAIN_MALICIOUS
+    PURGE_TRAIN_MALICIOUS = bool(enabled)
+    return PURGE_TRAIN_MALICIOUS
+
+
 def normal_event_mask(df: pd.DataFrame) -> np.ndarray:
-    """Rows usable for baseline fitting: answer-keyed malicious events are purged when labels exist."""
+    """Rows usable for baseline fitting.
+
+    With `PURGE_TRAIN_MALICIOUS` (default) answer-keyed malicious events and insider windows are
+    dropped; otherwise every row is kept and no label column is read at all.
+    """
+    if not PURGE_TRAIN_MALICIOUS:
+        return np.ones(len(df), dtype=bool)
     mask = np.ones(len(df), dtype=bool)
     for col in ("eval_is_malicious_event", "eval_is_insider_window"):
         if col in df:

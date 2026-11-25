@@ -15,7 +15,6 @@ DEFAULT_BLOCK_TRUST = 0.60
 DEFAULT_STEP_UP_TRUST = 0.80
 DEFAULT_MASK_TRUST = 0.90
 LINE_WORKER = RoleTier.LINE_WORKER.value
-DECOY_ASSET_PREFIX = "decoy"  # planted-honeypot assets in the asset registry
 
 
 class SAZTPolicyEngine:
@@ -27,7 +26,12 @@ class SAZTPolicyEngine:
         block_trust: float = DEFAULT_BLOCK_TRUST,
         step_up_trust: float = DEFAULT_STEP_UP_TRUST,
         mask_trust: float = DEFAULT_MASK_TRUST,
+        own_host_readonly_step_up: bool = True,
     ) -> None:
+        # SA-ZT consequence guard. It knows nothing about asset names: a read-only access on the
+        # subject's own terminal with no export channel attached cannot move data anywhere, so
+        # a score-driven block is answered with step-up authentication instead of a session kill.
+        self.own_host_readonly_step_up = bool(own_host_readonly_step_up)
         self.block_trust = float(block_trust)
         self.step_up_trust = float(step_up_trust)
         self.mask_trust = float(mask_trust)
@@ -43,16 +47,15 @@ class SAZTPolicyEngine:
         )
 
     @staticmethod
-    def _decoy_read_without_consequence(event: dict[str, Any]) -> bool:
-        """Opening a planted decoy with no export channel attached.
+    def _own_host_readonly_no_export(event: dict[str, Any]) -> bool:
+        """Read-only access on the own terminal (`host_class == 1`) with no export channel.
 
-        A decoy holds no real data, so reading it alone has no data-loss consequence: it is
-        answered with step-up authentication and an audit record, never by killing the session.
-        (Writing to it, reading it while exporting, or touching it on a stranger's dedicated
-        host keeps the normal handling; the last case is a hard gate.)
+        Such a request has no data-loss consequence of its own, so a score-driven block is
+        softened to step-up authentication. Writes, exports, other hosts and every hard-gated
+        request keep their normal handling. The rule looks at no asset name.
         """
         return (
-            str(event.get("asset_id", "")).startswith(DECOY_ASSET_PREFIX)
+            int(event.get("host_class", 0) or 0) == 1
             and event.get("action_canonical") == "File_Read"
             and not bool(event.get("exfil_channel_flag", False))
         )
@@ -79,7 +82,7 @@ class SAZTPolicyEngine:
         if fused.trust_score < self.block_trust:
             if self._production_monitor(event):
                 return DecisionAction.STEP_UP_AUTH
-            if self._decoy_read_without_consequence(event):
+            if self.own_host_readonly_step_up and self._own_host_readonly_no_export(event):
                 return DecisionAction.STEP_UP_AUTH
             return DecisionAction.BLOCK
         if sensitivity == AssetSensitivity.C1_HIGH and fused.trust_score < self.mask_trust:
@@ -102,15 +105,14 @@ class SAZTPolicyEngine:
             & (action == "File_Read")
             & (sensitivity != AssetSensitivity.C1_HIGH)
         )
-        # The decoy guard never overrides a hard gate (e.g. an outsider reading decoys on a
-        # stranger's dedicated host), so it only applies to score-driven blocks.
-        decoy_read = (
-            df["asset_id"].astype(str).str.startswith(DECOY_ASSET_PREFIX).to_numpy()
+        # The guard never overrides a hard gate, so it only applies to score-driven blocks.
+        readonly = (
+            (host_class == 1)
             & (action == "File_Read")
             & ~df["exfil_channel_flag"].to_numpy(dtype=bool)
-        )
+        ) if self.own_host_readonly_step_up else np.zeros(len(df), dtype=bool)
         low = ~hard & (trust < self.block_trust)
-        guarded = low & (monitor | decoy_read)
+        guarded = low & (monitor | readonly)
         step_up = ~hard & ~low & (trust < self.step_up_trust)
         mask_c1 = ~hard & ~low & (sensitivity == AssetSensitivity.C1_HIGH) & (trust < self.mask_trust)
         code = np.select([hard | (low & ~guarded), guarded, mask_c1, step_up], [1, 2, 3, 4], default=0)

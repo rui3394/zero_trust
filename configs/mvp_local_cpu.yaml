@@ -45,6 +45,16 @@ context:
   # subset still have an owner. `subset_train`: use the evaluated subset only.
   owner_fit_scope: "full_train"
 
+training:
+  # true  = Clean-Baseline: answer-keyed 2010 malicious events are purged from every fit
+  # false = fully unsupervised: no 2010 label is read by any fitter
+  purge_train_malicious: true
+
+policy:
+  # SA-ZT consequence guard (asset-name agnostic): a read-only access on the subject's own
+  # terminal with no export channel is answered with step-up auth, not a session kill.
+  own_host_readonly_step_up: true
+
 hard_gates:
   # A gate is kept only if its benign rate on the val split stays under this budget.
   max_benign_val_rate: 0.0005

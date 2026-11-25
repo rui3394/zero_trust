@@ -584,15 +584,17 @@ def test_policy_fail_close_and_safety_guards() -> None:
     trusted = FusedTrustResult(0.95, 0.0, False)
     risky = FusedTrustResult(0.10, 0.0, False)
     gated = FusedTrustResult(0.0, 0.0, True, "GATE_X")
-    c1_read = {"asset_sensitivity": 1, "action_canonical": "File_Read", "asset_id": "decoy|doc"}
+    c1_read = {"asset_sensitivity": 1, "action_canonical": "File_Read", "asset_id": "doc", "host_class": 1, "exfil_channel_flag": False}
     assert policy.evaluate(trusted, c1_read) is DecisionAction.ALLOW
     assert policy.evaluate(FusedTrustResult(0.85, 0.0, False), c1_read) is DecisionAction.MASK
-    assert policy.evaluate(risky, c1_read) is DecisionAction.STEP_UP_AUTH  # decoy read, no export channel
+    assert policy.evaluate(risky, c1_read) is DecisionAction.STEP_UP_AUTH  # read-only on the own terminal
     assert policy.evaluate(gated, c1_read) is DecisionAction.BLOCK  # a hard gate is never softened
-    write = {"asset_sensitivity": 1, "action_canonical": "File_Write", "asset_id": "decoy|doc", "exfil_channel_flag": False}
+    write = {"asset_sensitivity": 1, "action_canonical": "File_Write", "asset_id": "doc", "host_class": 1, "exfil_channel_flag": False}
     assert policy.evaluate(risky, write) is DecisionAction.BLOCK
-    export = {"asset_sensitivity": 1, "action_canonical": "File_Read", "asset_id": "decoy|doc", "exfil_channel_flag": True}
+    export = {"asset_sensitivity": 1, "action_canonical": "File_Read", "asset_id": "doc", "host_class": 1, "exfil_channel_flag": True}
     assert policy.evaluate(risky, export) is DecisionAction.BLOCK
+    elsewhere = dict(c1_read, host_class=3)
+    assert policy.evaluate(risky, elsewhere) is DecisionAction.BLOCK  # not the own terminal
     operator = {"asset_sensitivity": 2, "action_canonical": "File_Read", "asset_id": "x", "subject_role_tier": "LineWorker", "host_class": 1}
     assert policy.evaluate(risky, operator) is DecisionAction.STEP_UP_AUTH  # never stop the line
     # Engine timeout: c1 and privileged operations fail closed; own-HMI monitoring degrades safely.
@@ -603,15 +605,217 @@ def test_policy_fail_close_and_safety_guards() -> None:
 
     # Vectorized path agrees with the single-event path, including "guard never overrides a gate".
     frame = pd.DataFrame(
-        [dict(c1_read, subject_role_tier="Engineer", host_class=1, exfil_channel_flag=False), dict(write, subject_role_tier="Engineer", host_class=1, exfil_channel_flag=False),
-         dict(export, subject_role_tier="Engineer", host_class=1, exfil_channel_flag=True), dict(operator, exfil_channel_flag=False),
-         dict(c1_read, asset_id="doc", subject_role_tier="Engineer", host_class=1, exfil_channel_flag=False)]
+        [dict(c1_read, subject_role_tier="Engineer"), dict(write, subject_role_tier="Engineer"),
+         dict(export, subject_role_tier="Engineer"), dict(operator, exfil_channel_flag=False),
+         dict(c1_read, host_class=3, subject_role_tier="Engineer")]
     )
     actions = policy.evaluate_frame(frame, np.full(5, 0.10), np.array([True, False, False, False, False]))
     assert [a.value for a in actions] == ["BLOCK", "BLOCK", "BLOCK", "STEP_UP_AUTH", "BLOCK"]
     singles = [policy.evaluate(gated if i == 0 else risky, row).value for i, row in enumerate(frame.to_dict("records"))]
     assert all(type(a) is DecisionAction for a in actions)  # numpy must not degrade the Enum to str
     assert singles == ["BLOCK", "BLOCK", "BLOCK", "STEP_UP_AUTH", "BLOCK"]
+
+
+def test_policy_guard_is_asset_name_agnostic_and_switchable() -> None:
+    """The SA-ZT guard looks at the shape of the request only and can be switched off entirely."""
+    import inspect
+
+    from zt_engine.engine.fusion import FusedTrustResult
+    from zt_engine.engine.mock_pep import DecisionAction
+    from zt_engine.engine.policy_sazt import SAZTPolicyEngine
+
+    assert "decoy" not in inspect.getsource(SAZTPolicyEngine).lower()
+    policy = SAZTPolicyEngine(own_host_readonly_step_up=False)
+    frame = pd.DataFrame(
+        {
+            "asset_sensitivity": [1, 1, 1], "action_canonical": ["File_Read"] * 3, "asset_id": ["decoy|doc", "x", "y"],
+            "exfil_channel_flag": [False, False, False], "host_class": [1, 1, 4], "subject_role_tier": ["Engineer"] * 3,
+        }
+    )
+    off = policy.evaluate_frame(frame, np.full(3, 0.10), np.zeros(3, dtype=bool))
+    assert [a.value for a in off] == ["BLOCK"] * 3  # pure threshold: asset names are irrelevant
+    policy.own_host_readonly_step_up = True
+    on = policy.evaluate_frame(frame, np.full(3, 0.10), np.array([False, True, False]))
+    assert [a.value for a in on] == ["STEP_UP_AUTH", "BLOCK", "BLOCK"]  # own read-only softened, a gate is kept
+    assert policy.evaluate(FusedTrustResult(0.10, 0.0, False), {"action_canonical": "File_Read", "host_class": 1}) is DecisionAction.STEP_UP_AUTH
+
+
+def test_colab_config_has_every_key_the_pipeline_reads() -> None:
+    from zt_engine.models.m3_behavior import resolve_device
+    from zt_engine.pipeline import load_config
+
+
+    for name in ("mvp_local_cpu.yaml", "colab_t4_full.yaml"):
+        config = load_config(ROOT / "configs" / name)
+        proc = config["processed_data"]
+        for key in ("cert_parquet", "spedia_parquet", "vocab_maps_json", "etl_audit_json"):
+            assert proc[key], (name, key)
+        full = proc.get("cert_full_parquet", proc["cert_parquet"])  # the lookup the pipeline performs
+        assert full.endswith(".parquet")
+        assert all(len(config["split"][key]) == 2 for key in ("train", "val", "test"))
+        assert config["outputs"]["dir"] and config["outputs"]["checkpoints_dir"]
+        assert {"training", "policy", "hard_gates", "calibration", "zero_shot", "context"} <= set(config)
+        assert isinstance(config["training"]["purge_train_malicious"], bool)
+    colab = load_config(ROOT / "configs" / "colab_t4_full.yaml")
+    assert colab["project"]["device"] == "auto" and colab["processed_data"]["cert_full_parquet"]
+    assert str(resolve_device("auto")) in ("cpu", "cuda")
+
+
+def _pipeline_ready(frame: pd.DataFrame) -> pd.DataFrame:
+    """Add the canonical columns the five models read to a minimal split-only frame."""
+    return frame.assign(device_alert_level=0.0, exfil_channel_flag=False, asset_id="host_access", usb_mounted=False)
+
+
+def _small_config() -> dict:
+    from zt_engine.pipeline import load_config
+
+    config = json.loads(json.dumps(load_config(ROOT / "configs" / "mvp_local_cpu.yaml")))
+    config["models"]["m3_behavior"].update({"epochs": 1, "batch_size": 16, "window_size": 8, "hidden_dim": 8})
+    return config
+
+
+def test_m3_is_fitted_on_the_train_partition_only() -> None:
+    """Even with the non-causal ablation switch no validation step can enter the M3 loss."""
+    import zt_engine.pipeline as pipeline_module
+    from zt_engine.models.m3_behavior import M3TrainData
+
+    seen: dict = {}
+    original = pipeline_module.BehaviorTrustModel.fit
+
+    def spy(self, train_data: M3TrainData, **kwargs):
+        seen["frame"], seen["mask"] = train_data.df, train_data.loss_mask
+        return original(self, train_data, **kwargs)
+
+    pipeline_module.BehaviorTrustModel.fit = spy
+    try:
+        prepared = pipeline_module.prepare_cert(_pipeline_ready(_tiny_org_frame()), _small_config())
+        pipeline_module.TrustPipeline(_small_config()).fit(prepared)
+    finally:
+        pipeline_module.BehaviorTrustModel.fit = original
+    fitted = seen["frame"]
+    assert len(fitted) == len(prepared.splits.train) < len(prepared.ctx)
+    assert fitted["timestamp"].max() < pd.Timestamp("2010-11-01")  # the train period only
+    assert seen["mask"].shape == (len(fitted),)
+
+
+def test_purge_switch_closes_the_answer_keys_everywhere() -> None:
+    """One switch drives the split fitters and the model fitters alike."""
+    from zt_engine.data.splits import fit_train_only_artifacts
+    from zt_engine.models.base import normal_event_mask, set_purge_train_malicious
+
+    rows = []
+    for user, count in (("A", 2), ("B", 6)):  # B floods PC-1 during training
+        rows += [{"timestamp": pd.Timestamp("2010-02-01") + pd.Timedelta(hours=i), "subject_id": user, "host_id": "PC-1",
+                  "subject_role_tier": "Engineer", "subject_domain": "D", "action_canonical": "Logon",
+                  "subject_supervisor_id": "", "eval_is_malicious_event": user == "B", "eval_is_insider_window": user == "B"}
+                 for i in range(count)]
+    train = pd.DataFrame(rows)
+    train.attrs["split"] = "train"
+    try:
+        set_purge_train_malicious(True)
+        assert not normal_event_mask(train)[2:].any()  # B's answer-keyed rows are excluded
+        purged = fit_train_only_artifacts(train)["owner_pc_map"]
+        set_purge_train_malicious(False)
+        assert normal_event_mask(train).all()
+        unsupervised = fit_train_only_artifacts(train)["owner_pc_map"]
+    finally:
+        set_purge_train_malicious(True)
+    assert purged == {"PC-1": "A"} and unsupervised == {"PC-1": "B"}
+    assert normal_event_mask(train.drop(columns=["eval_is_malicious_event", "eval_is_insider_window"])).all()
+
+
+def test_host_trailing_window_shares_are_exact() -> None:
+    """First 25 events of a host shared by two users: exact trailing-window shares, no off-by-one."""
+    from zt_engine.data.splits import _causal_host_relations
+
+    rows = [
+        {"timestamp": pd.Timestamp("2010-01-01") + pd.Timedelta(hours=i), "subject_id": "A" if i % 2 == 0 else "B",
+         "host_id": "PC-1", "subject_supervisor_id": ""}
+        for i in range(25)
+    ]
+    rel = _causal_host_relations(pd.DataFrame(rows))
+    for i in range(25):
+        before = ((i + 1) // 2 if i % 2 == 0 else i // 2)  # the actor's earlier events
+        assert rel["own_share"][i] == pytest.approx(before / i if i else 0.0)
+    # A single-user host: every event after the first has share exactly 1. An off-by-one on the
+    # lower bound would drop the host's very first event and give (i - 1) / i instead.
+    solo = pd.DataFrame(
+        {
+            "timestamp": [pd.Timestamp("2010-01-01") + pd.Timedelta(hours=i) for i in range(5)],
+            "subject_id": "A", "host_id": "PC-9", "subject_supervisor_id": "",
+        }
+    )
+    assert _causal_host_relations(solo)["own_share"].tolist() == [0.0, 1.0, 1.0, 1.0, 1.0]
+
+
+def test_spedia_cross_domain_flag_is_causal_and_aligned() -> None:
+    from zt_engine.etl.build_parquet import load_canonical
+    from zt_engine.etl.spedia_adapter import causal_home_domain_differs
+
+    # Synthetic multi-domain stream: A stays home, B moves and comes back; ties go to the current domain.
+    stream = pd.DataFrame(
+        {"subject_id": ["A"] * 4 + ["B"] * 9, "domain": ["d1"] * 4 + ["d1", "d1", "d1", "d2", "d2", "d1", "d1", "d3", "d3"]}
+    )
+    flag = causal_home_domain_differs(stream["subject_id"], stream["domain"])
+    assert flag[:4].tolist() == [False] * 4  # never "cross" while the history is all one domain
+    assert flag[4:].tolist() == [False, False, False, True, True, False, False, True, True]
+    truncated = causal_home_domain_differs(stream["subject_id"][:8], stream["domain"][:8])
+    assert truncated.tolist() == flag[:8].tolist()  # strictly causal: the future changes nothing
+    switching = pd.DataFrame({"subject_id": ["B"] * 6, "domain": ["d1", "d2", "d1", "d2", "d2", "d1"]})
+    # d1,d2 | d1,d2,d2 | d1 : steps 2 and 4 are exact ties in the history -> the current domain wins
+    assert causal_home_domain_differs(switching["subject_id"], switching["domain"]).tolist() == [False, True, False, True, False, True]
+
+    need(SPEDIA)
+    sp = load_canonical(SPEDIA, VOCAB, dataset_key="spedia")
+    non_admin = sp["subject_role_tier"].astype(str).ne("ITAdmin").to_numpy()
+    tamper = sp["eval_is_system_tamper"].to_numpy() & non_admin
+    assert tamper.sum() > 0
+    assert sp.loc[tamper, "cross_domain_flag"].all()  # every non-admin system tamper is cross-domain
+    assert 0 < int(sp["cross_domain_flag"].sum()) < len(sp)  # neither constant nor everywhere
+
+
+def _scored_frame(n: int = 400, seed: int = 0) -> pd.DataFrame:
+    """Minimal scored frame (the columns the ablation helpers read) with separable signal in M5."""
+    from zt_engine.engine.mock_pep import DecisionAction
+    from zt_engine.pipeline import TRUST_COLUMNS
+
+    rng = np.random.RandomState(seed)
+    y = rng.rand(n) < 0.1
+    frame = pd.DataFrame(
+        {
+            "subject_id": "u", "subject_role_tier": "Engineer", "action_canonical": "File_Read", "asset_id": "a",
+            "asset_sensitivity": 3, "exfil_channel_flag": False, "host_class": 1, "is_off_hours": False, "is_sup_host": False,
+            "eval_is_malicious_event": y, "eval_is_insider_window": y, "eval_is_decoy_hit": rng.rand(n) < 0.2,
+            "eval_is_simulation": ~y, "eval_is_attacker_host": y & (rng.rand(n) < 0.5),
+            "eval_is_high_risk_cmd": y & (rng.rand(n) < 0.5), "eval_is_system_tamper": y & (rng.rand(n) < 0.5),
+            "decision": [DecisionAction.ALLOW] * n,
+        }
+    )
+    for i, col in enumerate(TRUST_COLUMNS):
+        frame[col] = np.clip(1.0 - (y * 0.8 if i == 4 else 0.0) - rng.rand(n) * 0.1, 0.0, 1.0)  # only M5 is informative
+        frame[f"conf_m{i + 1}"], frame[f"gate_m{i + 1}"] = 1.0, False
+    frame["m3_nll_ratio"] = 1.0 - frame["trust_m3"]
+    frame["trust_ungated"] = frame[list(TRUST_COLUMNS)].mean(axis=1)
+    frame["hard_gated"] = False
+    frame["risk_rank"] = 1.0 - frame["trust_ungated"]
+    return frame
+
+
+def test_ablation_tables_run_on_a_scored_frame() -> None:
+    """The ablation helpers only consume per-model scores: no refit, no policy, no asset names."""
+    from zt_engine.pipeline import decoy_subset_ablation, module_ablation, spedia_without_m2
+    from zt_engine.engine.gates import ALL_HARD_GATES
+
+    frame = _scored_frame()
+    table_a = module_ablation(frame)
+    assert set(table_a) == {"m1_identity", "m2_device", "m3_behavior", "m4_permission", "m5_context", "Fusion_noGate", "HardGates_only", "Full_System"}
+    assert table_a["m5_context"]["roc_auc"] > 0.9 and table_a["m1_identity"]["roc_auc"] < 0.8
+    assert table_a["HardGates_only"]["recall_at_fpr_0.05"] == 0.0  # nothing is gated in this frame
+    decoy = decoy_subset_ablation(frame)
+    assert decoy["events"] == int(frame["eval_is_decoy_hit"].sum()) and decoy["malicious"] + decoy["benign"] == decoy["events"]
+    table_c = spedia_without_m2(frame, ALL_HARD_GATES)
+    assert set(table_c["without_m2"]) == {"attacker_host", "high_risk_command", "system_tamper", "any_independent_label"}
+    assert table_c["without_m2"]["any_independent_label"]["roc_auc"] > 0.9  # M5 carries the signal, M2 is gone
 
 
 def test_policy_thresholds_are_quantiles_of_benign_scores() -> None:

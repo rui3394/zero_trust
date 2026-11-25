@@ -117,6 +117,30 @@ def anonymize_hosts(agent_names: list[str], *, seed: int = 42) -> dict[str, str]
     return {name: f"SPEDIA_H{i + 1:03d}" for i, name in enumerate(ordered)}
 
 
+def causal_home_domain_differs(subject: pd.Series, domain: pd.Series) -> np.ndarray:
+    """True when the event's domain is not the subject's dominant domain among *earlier* events.
+
+    Rows must already be in chronological order. For every event the per-domain counts of the
+    subject's strict history (current row excluded) are compared; the current domain wins ties,
+    and the first event of a subject (no history) never counts as cross-domain.
+    """
+    subject = subject.astype(str).to_numpy()
+    domain = domain.astype(str).to_numpy()
+    domains, dom_codes = np.unique(domain, return_inverse=True)
+    # For every event and every domain: how many earlier events the subject had in that domain
+    # (running sum of the per-domain indicator, minus the current row itself).
+    rows = np.arange(len(subject))
+    wide = np.zeros((len(subject), len(domains)), dtype=np.float64)
+    for code in range(len(domains)):
+        indicator = pd.Series((dom_codes == code).astype(np.float64))
+        wide[:, code] = indicator.groupby(subject, sort=False).cumsum().to_numpy() - (dom_codes == code)
+    # The current domain wins exact ties (it gets a half count more than its true history).
+    wide[rows, dom_codes] += 0.5
+    history = wide.sum(axis=1)  # earlier events of the subject across all domains (ties add up to 0.5)
+    home = wide.argmax(axis=1)
+    return (history > 0) & (dom_codes != home)
+
+
 def _parse_timestamp(values: pd.Series) -> pd.Series:
     try:
         return pd.to_datetime(values, format="%Y-%m-%d %H:%M:%S.%f")
@@ -203,18 +227,13 @@ def transform_spedia_to_canonical(spedia_csv: str | Path) -> tuple[pd.DataFrame,
     out["subject_ldap_active"] = True
 
     # ---- Causal cross-domain flag -----------------------------------------------------------
-    # Home domain = dominant host partition of the subject's *past* events (ties -> current).
+    # The system-path marker travels *with* the rows: it is attached before the chronological
+    # sort and dropped again, so it can never be applied to unrelated (pre-sort) row positions.
+    out["_system_asset"] = (has_path & path.map(is_system_path)).to_numpy()
     out = out.sort_values("timestamp", kind="stable").reset_index(drop=True)
-    dom_codes = pd.factorize(out["subject_domain"])[0]
-    n_dom = int(dom_codes.max()) + 1
-    user_codes = pd.factorize(out["subject_id"])[0]
-    prior = out.groupby(["subject_id", "subject_domain"], sort=False).cumcount().to_numpy()
-    wide = np.zeros((len(out), n_dom), dtype=np.float64)
-    wide[np.arange(len(out)), dom_codes] = prior + 0.5
-    home = wide.argmax(axis=1)
-    system_asset = has_path.to_numpy() & path.map(is_system_path).to_numpy()
+    left_home = causal_home_domain_differs(out["subject_id"], out["subject_domain"])
     non_admin = out["subject_role_tier"].ne(RoleTier.IT_ADMIN.value).to_numpy()
-    out["cross_domain_flag"] = (dom_codes != home) | (system_asset & non_admin)
+    out["cross_domain_flag"] = left_home | (out.pop("_system_asset").to_numpy() & non_admin)
 
     out["is_own_host"] = pd.array([pd.NA] * len(out), dtype="boolean")
     return out, hosts

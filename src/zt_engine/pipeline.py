@@ -23,7 +23,7 @@ from zt_engine.data.splits import (
     select_unseen_users,
 )
 from zt_engine.engine.fusion import MODEL_ORDER, fuse_frame_scores
-from zt_engine.engine.gates import ALL_HARD_GATES, GATE_DESCRIPTIONS, NO_GATE, compute_hard_gates
+from zt_engine.engine.gates import ALL_HARD_GATES, GATE_CRITICAL_DEVICE, GATE_DESCRIPTIONS, NO_GATE, compute_hard_gates
 from zt_engine.engine.mock_pep import DecisionAction
 from zt_engine.engine.policy_sazt import SAZTPolicyEngine
 from zt_engine.eval.metrics import (
@@ -34,7 +34,7 @@ from zt_engine.eval.metrics import (
     peak_memory_mb,
     to_jsonable,
 )
-from zt_engine.models.base import normal_event_mask
+from zt_engine.models.base import normal_event_mask, set_purge_train_malicious
 from zt_engine.models.m1_identity import IdentityTrustModel
 from zt_engine.models.m2_device import DeviceTrustModel
 from zt_engine.models.m3_behavior import M3TrainData, BehaviorTrustModel
@@ -140,12 +140,16 @@ class TrustPipeline:
             "m4_permission": PermissionMatchModel(),
             "m5_context": ContextTrustModel(seed=self.seed),
         }
-        self.policy = SAZTPolicyEngine()
+        training = config.get("training", {})
+        self.purge_train_malicious = set_purge_train_malicious(training.get("purge_train_malicious", True))
+        self.own_host_readonly_step_up = bool(config.get("policy", {}).get("own_host_readonly_step_up", True))
+        self.policy = SAZTPolicyEngine(own_host_readonly_step_up=self.own_host_readonly_step_up)
         self.enabled_gates: tuple[str, ...] = ALL_HARD_GATES
         self.disabled_gates: dict[str, float] = {}
         self.gate_val_rates: dict[str, float] = {}
         self.thresholds: dict[str, float] = {}
         self._ctx_scored: pd.DataFrame | None = None
+        self._ctx_frame: pd.DataFrame | None = None  # the scored stream (independent of M3.fit)
         self.fit_seconds: float = 0.0
         self.batch_scoring_seconds: float = 0.0
         self.batch_scoring_events: int = 0
@@ -157,13 +161,21 @@ class TrustPipeline:
         for name in ("m1_identity", "m2_device", "m4_permission", "m5_context"):
             self.models[name].fit(train)
         m3_cfg = self.config.get("models", {}).get("m3_behavior", {})
+        # Strictly the train partition: with the non-causal ablation switch a window spanning the
+        # 10/31-11/01 boundary would otherwise pull validation steps into the training loss.
+        train = prepared.splits.train.reset_index(drop=True)
         self.models["m3_behavior"].fit(
-            M3TrainData(df=prepared.ctx, loss_mask=prepared.loss_mask),
+            M3TrainData(
+                df=train,
+                loss_mask=prepared.loss_mask[prepared.splits.train.index.to_numpy()] if self.purge_train_malicious
+                else np.ones(len(train), dtype=bool),
+            ),
             epochs=int(m3_cfg.get("epochs", 5)),
             batch_size=int(m3_cfg.get("batch_size", 128)),
             lr=float(m3_cfg.get("lr", 1e-3)),
             seed=self.seed,
         )
+        self._ctx_frame, self._ctx_scored = prepared.ctx, None
         val_scored = self.score_trust(prepared.splits.val, reuse_ctx=True)
         self._calibrate(val_scored)
         self.fit_seconds = time.perf_counter() - started
@@ -200,6 +212,7 @@ class TrustPipeline:
             block_trust=1.0 - self.thresholds["block"],
             step_up_trust=1.0 - self.thresholds["step_up"],
             mask_trust=1.0 - self.thresholds["mask"],
+            own_host_readonly_step_up=self.own_host_readonly_step_up,
         )
 
     # ------------------------------------------------------------------ scoring
@@ -223,7 +236,7 @@ class TrustPipeline:
         """Per-model `<S_m, C_m>`, hard gates and fused trust for every row of `df`."""
         if reuse_ctx and self._ctx_scored is None:
             started = time.perf_counter()
-            self._ctx_scored = self._score(self.models["m3_behavior"]._fitted_frame)
+            self._ctx_scored = self._score(self._ctx_frame)
             self.batch_scoring_seconds = time.perf_counter() - started
             self.batch_scoring_events = len(self._ctx_scored)
         if reuse_ctx:
@@ -251,13 +264,20 @@ class TrustPipeline:
         scored["uncertainty"] = fused["uncertainty"]
         scored["trust_fused"] = fused["trust_fused"]
         scored["risk"] = 1.0 - fused["trust_fused"]
+        scored["trust_ungated"] = ungated
         # Ranking score for low-FPR curves: gated events sort first, ordered by their pre-gate
         # evidence, so a hard gate never creates a block of tied maximum scores.
         scored["risk_rank"] = np.where(gates.mask, 1.0 + (1.0 - ungated), 1.0 - fused["trust_fused"])
         return scored
 
-    def decide(self, scored: pd.DataFrame) -> np.ndarray:
-        return self.policy.evaluate_frame(scored, scored["trust_fused"].to_numpy(), scored["hard_gated"].to_numpy())
+    def decide(self, scored: pd.DataFrame, *, guard: bool | None = None) -> np.ndarray:
+        """Policy decisions; `guard=False` evaluates the pure-threshold policy (SA-ZT guard off)."""
+        saved = self.policy.own_host_readonly_step_up
+        self.policy.own_host_readonly_step_up = saved if guard is None else guard
+        try:
+            return self.policy.evaluate_frame(scored, scored["trust_fused"].to_numpy(), scored["hard_gated"].to_numpy())
+        finally:
+            self.policy.own_host_readonly_step_up = saved
 
     def score(self, df: pd.DataFrame, *, reuse_ctx: bool = False) -> pd.DataFrame:
         scored = self.score_trust(df, reuse_ctx=reuse_ctx)
@@ -390,24 +410,124 @@ def evaluate_cert(pipe: TrustPipeline, prepared: PreparedData) -> dict[str, Any]
     gate_counts = test_scored.loc[test_scored["hard_gated"], "gate_reason"].value_counts()
     result["test_gate_fires"] = {str(k): int(v) for k, v in gate_counts.items()}
     result["test_decisions"] = dict(pd.Series(decision_values(test_scored["decision"].to_numpy())).value_counts().items())
-    # Transparency for the decoy-read guard: what it saved and what it cost, in events.
+    # Guard on / off on the same scores, so both columns are directly comparable.
+    unguarded = test_scored.copy()
+    unguarded["decision"] = pipe.decide(unguarded, guard=False)
+    result["test_policy_guard_off"] = evaluate_split(unguarded, thresholds)
+    result["false_block_rates_guard_off"] = compute_industrial_false_block_rates(
+        unguarded, unguarded["decision"].isin(BLOCKING).to_numpy()
+    )
     benign_test = normal_event_mask(test_scored)
-    guarded = (
-        test_scored["decision"].eq(DecisionAction.STEP_UP_AUTH)
-        & ~test_scored["hard_gated"]
-        & (test_scored["trust_fused"] < pipe.policy.block_trust)
-        & test_scored["asset_id"].astype(str).str.startswith("decoy")
-        & test_scored["action_canonical"].astype(str).eq("File_Read")
-        & ~test_scored["exfil_channel_flag"]
-    ).to_numpy()
-    result["decoy_read_guard"] = {
-        "rule": "reading a decoy with no export channel is never a session kill (step-up instead) unless hard-gated",
+    guarded = unguarded["decision"].isin(BLOCKING).to_numpy() & ~test_scored["decision"].isin(BLOCKING).to_numpy()
+    result["own_host_readonly_guard"] = {
+        "rule": "read-only access on the own terminal with no export channel: step-up instead of a "
+                "score-driven block (never overrides a hard gate); no asset name is inspected",
+        "enabled": pipe.own_host_readonly_step_up,
         "benign_events_downgraded_from_block": int((guarded & benign_test).sum()),
         "malicious_events_downgraded_from_block": int((guarded & ~benign_test).sum()),
     }
+    result["ablation_a_cert_test_modules"] = module_ablation(test_scored)
+    result["ablation_a_decoy_hit_subset"] = decoy_subset_ablation(test_scored)
     result["fit_seconds"] = pipe.fit_seconds
     result["m3_train_log"] = pipe.models["m3_behavior"].train_log
     return result
+
+
+ABLATION_KEYS = (
+    "roc_auc", "pr_auc", "recall_at_fpr_0.001", "recall_at_fpr_0.005", "recall_at_fpr_0.01", "recall_at_fpr_0.05",
+)
+
+
+def _compact(metrics: dict[str, Any]) -> dict[str, Any]:
+    return {k: v for k, v in metrics.items() if k in ABLATION_KEYS}
+
+
+def module_ablation(scored: pd.DataFrame) -> dict[str, Any]:
+    """Table A: each decoupled model alone, the fusion without gates, the gates alone, the full system."""
+    y = scored["eval_is_malicious_event"].to_numpy(dtype=bool)
+    systems = {name: 1.0 - scored[col].to_numpy() for name, col in zip(MODEL_ORDER, TRUST_COLUMNS)}
+    systems["Fusion_noGate"] = 1.0 - scored["trust_ungated"].to_numpy()
+    systems["HardGates_only"] = scored["hard_gated"].to_numpy(dtype=float)
+    systems["Full_System"] = scored["risk_rank"].to_numpy()
+    return {name: _compact(compute_low_fpr_metrics(y, risk)) for name, risk in systems.items()}
+
+
+def decoy_subset_ablation(scored: pd.DataFrame) -> dict[str, Any]:
+    """Pure-model separability *inside* the decoy-hit subset (no policy, no asset-name rule)."""
+    rows = scored[scored["eval_is_decoy_hit"].to_numpy(dtype=bool)]
+    y = rows["eval_is_malicious_event"].to_numpy(dtype=bool)
+    return {
+        "events": int(len(rows)),
+        "malicious": int(y.sum()),
+        "benign": int((~y).sum()),
+        "Fusion_noGate": _compact(compute_low_fpr_metrics(y, 1.0 - rows["trust_ungated"].to_numpy())),
+        "Full_System": _compact(compute_low_fpr_metrics(y, rows["risk_rank"].to_numpy())),
+    }
+
+
+def spedia_without_m2(scored: pd.DataFrame, enabled_gates: tuple[str, ...]) -> dict[str, Any]:
+    """Table C: zero Wazuh input (M1+M3+M4+M5, critical-device gate off) on labels that are not
+    defined by the Wazuh level. Positives = label & ~`_simulation`, negatives = `_simulation` rows."""
+    frame_scores = TrustPipeline._frame_scores(scored)
+    frame_scores.pop("m2_device")
+    gated = compute_hard_gates(
+        scored, frame_scores, enabled=tuple(g for g in enabled_gates if g != GATE_CRITICAL_DEVICE)
+    ).mask
+    ungated = fuse_frame_scores(frame_scores, gate_mask=None)["trust_fused"]
+    fused = fuse_frame_scores(frame_scores, gate_mask=gated)["trust_fused"]
+    risks = {
+        "without_m2": np.where(gated, 1.0 + (1.0 - ungated), 1.0 - fused),
+        "full_m1_to_m5": scored["risk_rank"].to_numpy(),
+        "m3_alone": 1.0 - scored["trust_m3"].to_numpy(),
+    }
+    sim = scored["eval_is_simulation"].to_numpy(dtype=bool)
+    attacker = scored["eval_is_attacker_host"].to_numpy(dtype=bool)
+    high_risk = scored["eval_is_high_risk_cmd"].to_numpy(dtype=bool) & ~sim
+    tamper = scored["eval_is_system_tamper"].to_numpy(dtype=bool) & ~sim
+    labels = {
+        "attacker_host": attacker,
+        "high_risk_command": high_risk,
+        "system_tamper": tamper,
+        "any_independent_label": attacker | high_risk | tamper,
+    }
+    out: dict[str, Any] = {
+        "definition": "positives = label & ~_simulation, negatives = _simulation rows",
+        "positives": {name: int(lab.sum()) for name, lab in labels.items()},
+    }
+    for variant, risk in risks.items():
+        out[variant] = {
+            name: _compact(compute_low_fpr_metrics(lab[subset], risk[subset])) for name, lab in labels.items() for subset in [lab | sim]
+        }
+    return out
+
+
+def test_only(pipe: TrustPipeline, prepared: PreparedData) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any]]:
+    """Test-split evaluation of a pipeline (scores, false-block rates, guard-on and guard-off)."""
+    test = pipe.score(prepared.splits.test, reuse_ctx=True)
+    off = test.copy()
+    off["decision"] = pipe.decide(off, guard=False)
+    return (
+        evaluate_split(test, pipe.thresholds),
+        compute_industrial_false_block_rates(test, test["decision"].isin(BLOCKING).to_numpy()),
+        evaluate_split(off, pipe.thresholds),
+        compute_industrial_false_block_rates(off, off["decision"].isin(BLOCKING).to_numpy()),
+    )
+
+
+def purge_summary(block: dict[str, Any], fb: dict[str, Any], block_off: dict[str, Any], fb_off: dict[str, Any]) -> dict[str, Any]:
+    """Table B row: ranking metrics plus the operating point with the SA-ZT guard on and off."""
+    def op(b: dict[str, Any]) -> dict[str, Any]:
+        return {"recall": b["malicious_event"]["blocked_at_operating_point"]["recall"],
+                "fpr": b["malicious_event"]["blocked_at_operating_point"]["fpr"]}
+
+    return {
+        **_compact(block["malicious_event"]),
+        "operating_point_guard_on": op(block),
+        "operating_point_guard_off": op(block_off),
+        "itadmin_cross_host_logon_false_block": fb["benign_itadmin_cross_host_logon"]["false_block_rate"],
+        "decoy_hit_false_block_guard_on": fb["benign_decoy_file_hit"]["false_block_rate"],
+        "decoy_hit_false_block_guard_off": fb_off["benign_decoy_file_hit"]["false_block_rate"],
+    }
 
 
 def per_scenario_recall(test_scored: pd.DataFrame) -> dict[str, Any]:
@@ -456,7 +576,9 @@ def evaluate_zero_shot(pipe: TrustPipeline, spedia_scored: pd.DataFrame) -> dict
         }
 
     sim_blocked = float((simulation & blocked).sum() / max(simulation.sum(), 1))
-    return {"note": "Zero-shot: no SPEDIA labels or events used for fitting; models come from CERT train only.",
+    return {
+        "ablation_c_without_m2": spedia_without_m2(scored, pipe.enabled_gates),
+        "note": "Zero-shot: no SPEDIA labels or events used for fitting; models come from CERT train only.",
         "events": int(len(scored)),
         "protocol_a_high_confidence": {
             "definition": "positives = eval_high_conf_malicious, negatives = _simulation rows",
@@ -464,7 +586,8 @@ def evaluate_zero_shot(pipe: TrustPipeline, spedia_scored: pd.DataFrame) -> dict
             "operating_point": operating_point_metrics(high_conf[protocol_a], blocked[protocol_a].astype(float), 0.5),
         },
         "protocol_b_all_alerts": {
-            "definition": "positives = eval_all_alert_ge7 over every row",
+            "definition": "AUXILIARY ONLY: positives = eval_all_alert_ge7 over every row. The label is defined "
+                           "by the Wazuh level, which M2 also reads: a proxy-label loop, not evidence of transfer.",
             **compute_low_fpr_metrics(alert7, risk),
             "operating_point": operating_point_metrics(alert7, blocked.astype(float), 0.5),
         },
@@ -574,10 +697,10 @@ def run_mvp(config_path: str | Path, *, base_dir: str | Path = ".") -> dict[str,
     cert = load_canonical(base / proc["cert_parquet"], vocab_path)
     topology = None
     if config.get("context", {}).get("owner_fit_scope", "full_train") == "full_train":
-        if Path(proc["cert_parquet"]).name != Path(proc["cert_full_parquet"]).name:
-            topology = load_topology_source(base / proc["cert_full_parquet"])
+        full_parquet = proc.get("cert_full_parquet", proc["cert_parquet"])
+        if Path(proc["cert_parquet"]).name != Path(full_parquet).name:
+            topology = load_topology_source(base / full_parquet)
     prepared = prepare_cert(cert, config, topology_source=topology)
-    del cert, topology
     pipe = TrustPipeline(config).fit(prepared)
 
     results = evaluate_cert(pipe, prepared)
@@ -586,6 +709,20 @@ def run_mvp(config_path: str | Path, *, base_dir: str | Path = ".") -> dict[str,
     spedia_scored = pipe.score_spedia(spedia)
     spedia_seconds = time.perf_counter() - spedia_started
     results["zero_shot_cert_to_spedia"] = evaluate_zero_shot(pipe, spedia_scored)
+    # Table B: refit everything with the 2010 answer keys closed (fully unsupervised).
+    try:
+        unsup_config = {**config, "training": {**config.get("training", {}), "purge_train_malicious": False}}
+        unsup_prepared = prepare_cert(cert, unsup_config, topology_source=topology)
+        unsup = TrustPipeline(unsup_config).fit(unsup_prepared)
+        results["ablation_b_purge_train_malicious"] = {
+            "true_clean_baseline": purge_summary(
+                results["test"], results["test_false_block_rates"],
+                results["test_policy_guard_off"], results["false_block_rates_guard_off"]),
+            "false_fully_unsupervised": purge_summary(*test_only(unsup, unsup_prepared)),
+        }
+    finally:
+        set_purge_train_malicious(True)
+    del cert, topology
     results["latency"] = {
         **measure_latency(pipe, prepared),
         "batch_amortized_cert_ms_per_event": 1000.0 * pipe.batch_scoring_seconds / max(pipe.batch_scoring_events, 1),
@@ -640,11 +777,27 @@ def _pct(value: Any) -> str:
     return "n/a" if value is None else f"{100.0 * float(value):.2f}%"
 
 
+def _ablation_table(title: str, rows: dict[str, Any], note: str = "") -> list[str]:
+    lines = ["", f"## {title}", ""]
+    if note:
+        lines += [f"_{note}_", ""]
+    lines += ["| System | ROC-AUC | PR-AUC | R@0.1% | R@0.5% | R@1% | R@5% |", "| --- | --- | --- | --- | --- | --- | --- |"]
+    for name, m in rows.items():
+        lines.append(
+            f"| {name} | {m['roc_auc']:.4f} | {m['pr_auc']:.4f} | {_pct(m['recall_at_fpr_0.001'])} | "
+            f"{_pct(m['recall_at_fpr_0.005'])} | {_pct(m['recall_at_fpr_0.01'])} | {_pct(m['recall_at_fpr_0.05'])} |"
+        )
+    return lines
+
+
 def render_summary_md(results: dict[str, Any]) -> str:
     test = results["test"]["malicious_event"]
     cold = results["test_unseen_users_cold_start"]["malicious_event"]
     zero = results["zero_shot_cert_to_spedia"]
     fb = results["test_false_block_rates"]
+    off, fbo = results["test_policy_guard_off"], results["false_block_rates_guard_off"]
+    abl_c = zero["ablation_c_without_m2"]
+    purge_b = results["ablation_b_purge_train_malicious"]
     lines = [
         f"# T01 MVP Summary ({results.get('device', 'cpu')})",
         "",
@@ -688,6 +841,35 @@ def render_summary_md(results: dict[str, Any]) -> str:
         )
     lines += [
         "",
+        *_ablation_table("Ablation A: CERT test, per module", results["ablation_a_cert_test_modules"]),
+        *_ablation_table(
+            "Ablation A: decoy-hit subset only (pure model scores, no policy)",
+            {k: v for k, v in results["ablation_a_decoy_hit_subset"].items() if isinstance(v, dict)},
+            f"decoy-hit events = {results['ablation_a_decoy_hit_subset']['events']} "
+            f"(malicious {results['ablation_a_decoy_hit_subset']['malicious']})",
+        ),
+        "",
+        "## SA-ZT own-host read-only guard on vs off (CERT test, identical scores)", "",
+        "| Setting | Event recall @op | FPR @op | ITAdmin cross-PC logon FB | decoy-hit FB |",
+        "| --- | --- | --- | --- | --- |",
+        f"| guard on | {_pct(test['blocked_at_operating_point']['recall'])} | {_pct(test['blocked_at_operating_point']['fpr'])} | "
+        f"{_pct(fb['benign_itadmin_cross_host_logon']['false_block_rate'])} | {_pct(fb['benign_decoy_file_hit']['false_block_rate'])} |",
+        f"| guard off (pure threshold) | {_pct(off['malicious_event']['blocked_at_operating_point']['recall'])} | "
+        f"{_pct(off['malicious_event']['blocked_at_operating_point']['fpr'])} | "
+        f"{_pct(fbo['benign_itadmin_cross_host_logon']['false_block_rate'])} | {_pct(fbo['benign_decoy_file_hit']['false_block_rate'])} |",
+        "",
+        "## Ablation B: are the 2010 answer keys purged from training? (CERT test)", "",
+        "| Setting | ROC-AUC | PR-AUC | R@0.1% | R@1% | Recall @op (guard on / off) |",
+        "| --- | --- | --- | --- | --- | --- |",
+        f"| purge = true (clean-baseline) | {purge_b['true_clean_baseline']['roc_auc']:.4f} | {purge_b['true_clean_baseline']['pr_auc']:.4f} | "
+        f"{_pct(purge_b['true_clean_baseline']['recall_at_fpr_0.001'])} | {_pct(purge_b['true_clean_baseline']['recall_at_fpr_0.01'])} | "
+        f"{_pct(purge_b['true_clean_baseline']['operating_point_guard_on']['recall'])} / {_pct(purge_b['true_clean_baseline']['operating_point_guard_off']['recall'])} |",
+        f"| purge = false (fully unsupervised) | {purge_b['false_fully_unsupervised']['roc_auc']:.4f} | {purge_b['false_fully_unsupervised']['pr_auc']:.4f} | "
+        f"{_pct(purge_b['false_fully_unsupervised']['recall_at_fpr_0.001'])} | {_pct(purge_b['false_fully_unsupervised']['recall_at_fpr_0.01'])} | "
+        f"{_pct(purge_b['false_fully_unsupervised']['operating_point_guard_on']['recall'])} / {_pct(purge_b['false_fully_unsupervised']['operating_point_guard_off']['recall'])} |",
+        *_ablation_table("Ablation C: SPEDIA without M2 (zero Wazuh input), independent labels", abl_c["without_m2"], abl_c["definition"]),
+        *_ablation_table("Ablation C: SPEDIA full M1..M5, the same independent labels", abl_c["full_m1_to_m5"]),
+        *_ablation_table("Ablation C: SPEDIA M3 alone, the same independent labels", abl_c["m3_alone"]),
         "## CERT -> SPEDIA zero-shot",
         "",
         f"- Protocol A (high-confidence vs `_simulation`): ROC-AUC {zero['protocol_a_high_confidence']['roc_auc']:.4f}, PR-AUC {zero['protocol_a_high_confidence']['pr_auc']:.4f}",
