@@ -26,6 +26,35 @@ ALL_HARD_GATES: tuple[str, ...] = (
     GATE_ADMIN_SUP_HOST,
     GATE_ADMIN_C1_EXPORT,
 )
+STATISTICAL_HARD_GATES: frozenset[str] = frozenset({GATE_EXTREME_USB_SURGE})
+STRICT_STRUCTURAL_VAL_RATE: float = 5e-5
+
+
+def gate_rank_tier(
+    reasons: np.ndarray,
+    gate_val_rates: Mapping[str, float] | None = None,
+    *,
+    strict_val_rate: float = STRICT_STRUCTURAL_VAL_RATE,
+) -> np.ndarray:
+    """Two-tier unsupervised ranking offset for hard gates (0 = ungated, 1 = statistical, 2 = structural).
+
+    Uses *only* each gate's benign validation firing rate (zero attack labels): strict structural
+    policy violations (`benign_val_rate <= 5e-5`, e.g., foreign dedicated host data access) rank in
+    tier 2 (`[2, 3]`), while statistical surge gates (`~3e-4` benign val rate) rank in tier 1
+    (`[1, 2]`), above ungated scores (`[0, 1]`) without displacing near-100%-pure structural hits.
+    """
+    tiers = np.zeros(len(reasons), dtype=np.float64)
+    rates = gate_val_rates or {}
+    for gate in ALL_HARD_GATES:
+        hit = reasons == gate
+        if not np.any(hit):
+            continue
+        if gate in rates:
+            is_strict = float(rates[gate]) <= strict_val_rate
+        else:
+            is_strict = gate not in STATISTICAL_HARD_GATES
+        tiers[hit] = 2.0 if is_strict else 1.0
+    return tiers
 GATE_DESCRIPTIONS: dict[str, str] = {
     GATE_DEPARTED: "M1: account absent from the LDAP roster for >= 2 consecutive months but still active",
     GATE_CRITICAL_DEVICE: "M2: max-severity device alert (Wazuh level 12) on the source terminal",

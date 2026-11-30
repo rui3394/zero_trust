@@ -1215,3 +1215,109 @@ def test_pre_exfil_lead_time_metric_is_exact() -> None:
     assert out["overall"]["pre_exfil_rate"] == pytest.approx(1.0)
     assert out["overall"]["median_lead_time_before_end_hours"] == pytest.approx(2.0)
     assert out["overall"]["median_mttd_minutes"] == pytest.approx(0.0)
+
+
+def test_gate_rank_tier_separates_structural_and_statistical_gates() -> None:
+    """Two-tier gate ranking puts strict structural gates above statistical surge gates using benign val rates only."""
+    from zt_engine.engine.gates import (
+        GATE_ADMIN_SUP_HOST,
+        GATE_EXTREME_USB_SURGE,
+        GATE_FOREIGN_HOST,
+        NO_GATE,
+        gate_rank_tier,
+    )
+
+    reasons = np.array([NO_GATE, GATE_EXTREME_USB_SURGE, GATE_FOREIGN_HOST, GATE_ADMIN_SUP_HOST], dtype=object)
+    val_rates = {
+        GATE_FOREIGN_HOST: 0.0,
+        GATE_ADMIN_SUP_HOST: 5.74e-6,
+        GATE_EXTREME_USB_SURGE: 3.16e-4,
+    }
+    tiers = gate_rank_tier(reasons, val_rates)
+    assert tiers.tolist() == [0.0, 1.0, 2.0, 2.0]
+    # Fallback without val_rates agrees.
+    assert gate_rank_tier(reasons, None).tolist() == [0.0, 1.0, 2.0, 2.0]
+
+
+def test_baselines_run_causally_with_finite_scores() -> None:
+    """All 5 same-protocol baselines run cleanly end-to-end on synthetic data including unseen cold-start users."""
+    from zt_engine.eval.baselines import (
+        CausalTabularEncoder,
+        evaluate_baseline_risk,
+        render_baseline_comparison_md,
+        run_deeplog,
+        run_gids_lite,
+        run_isfl_ae,
+        run_isolation_forest,
+        run_lan_unsup,
+    )
+    from zt_engine.pipeline import prepare_cert
+
+    rng = np.random.RandomState(7)
+    rows = []
+    users = [f"U{i:02d}" for i in range(10)]
+    for u_idx, uid in enumerate(users):
+        role = "ITAdmin" if u_idx == 0 else "Engineer"
+        for day in range(45):
+            ts = pd.Timestamp("2010-08-01 09:00:00") + pd.Timedelta(days=day * 5, minutes=int(rng.randint(0, 60)))
+            is_test = ts >= pd.Timestamp("2011-01-01")
+            mal = bool(is_test and u_idx in (1, 9) and day % 3 == 0)
+            rows.append(
+                {
+                    "timestamp": ts,
+                    "subject_id": uid,
+                    "subject_role_tier": role,
+                    "subject_domain": "R&D",
+                    "subject_supervisor_id": "U00",
+                    "subject_ldap_active": True,
+                    "host_id": f"PC-{u_idx:02d}" if not mal else "PC-03",
+                    "action_canonical": "Device_Event" if mal else "File_Read",
+                    "asset_id": "removable|doc" if mal else "local|doc",
+                    "asset_sensitivity": 1 if mal else 3,
+                    "exfil_channel_flag": mal,
+                    "cross_domain_flag": mal,
+                    "device_alert_level": 0.0,
+                    "usb_mounted": mal,
+                    "removable_exe_write": False,
+                    "event_seq": day,
+                    "eval_is_malicious_event": mal,
+                    "eval_is_insider_window": mal,
+                    "eval_scenario_id": 2 if mal else 0,
+                    "eval_is_decoy_hit": False,
+                }
+            )
+    df = pd.DataFrame(rows)
+    cfg = {
+        "project": {"seed": 42},
+        "split": {
+            "train": ["2010-01-01", "2010-10-31"],
+            "val": ["2010-11-01", "2010-12-31"],
+            "test": ["2011-01-01", "2011-05-31"],
+            "unseen_user_ratio": 0.2,
+        },
+        "models": {"dedicated_owner_threshold": 0.6},
+        "training": {"purge_train_malicious": False},
+    }
+    prepared = prepare_cert(df, cfg)
+    enc = CausalTabularEncoder().fit(prepared.splits.train)
+    x_all = enc.transform(prepared.ctx)
+    assert np.isfinite(x_all).all()
+
+    results = {}
+    for name, fn in (
+        ("isolation_forest", lambda: run_isolation_forest(prepared, x_all, seed=42, max_fit_rows=500)),
+        ("gids_lite", lambda: run_gids_lite(prepared, seed=42)),
+        ("isfl_ae", lambda: run_isfl_ae(prepared, x_all, device_name="cpu", seed=42, stage1_epochs=2, stage2_epochs=2, batch_size=64)),
+        ("deeplog", lambda: run_deeplog(prepared, device_name="cpu", seed=42, epochs=2, samples_per_epoch=128)),
+        ("lan_unsup", lambda: run_lan_unsup(prepared, device_name="cpu", seed=42, epochs=2, samples_per_epoch=128)),
+    ):
+        risk, fit_s, score_s = fn()
+        assert len(risk) == len(prepared.ctx) and np.isfinite(risk).all()
+        results[name] = evaluate_baseline_risk(name, risk, prepared, fit_seconds=fit_s, score_seconds=score_s)
+        assert 0.0 <= results[name]["test"]["roc_auc"] <= 1.0
+        # Verify per-scenario enum blocking computes non-zero recall when malicious rows are flagged.
+        if results[name]["test"]["blocked_at_operating_point"]["recall"] > 0.0:
+            assert results[name]["per_scenario"]["scenario_2"]["event_recall"] > 0.0
+
+    md = render_baseline_comparison_md(results, meta={"total_events": len(df), "test_events": len(prepared.splits.test), "test_positives": int(prepared.splits.test["eval_is_malicious_event"].sum()), "unseen_users": len(prepared.splits.unseen_users), "device": "cpu"})
+    assert "ISFL-AE (IEEE TIFS'26)" in md and "LAN-Unsup (IEEE TIFS'24)" in md and "GIDS-Lite (ACM CCS'26)" in md

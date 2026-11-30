@@ -25,7 +25,15 @@ from zt_engine.data.splits import (
     select_unseen_users,
 )
 from zt_engine.engine.fusion import MODEL_ORDER, TailRiskFusion, fuse_frame_scores
-from zt_engine.engine.gates import ALL_HARD_GATES, GATE_CRITICAL_DEVICE, GATE_DESCRIPTIONS, GATE_EXTREME_USB_SURGE, NO_GATE, compute_hard_gates
+from zt_engine.engine.gates import (
+    ALL_HARD_GATES,
+    GATE_CRITICAL_DEVICE,
+    GATE_DESCRIPTIONS,
+    GATE_EXTREME_USB_SURGE,
+    NO_GATE,
+    compute_hard_gates,
+    gate_rank_tier,
+)
 from zt_engine.engine.mock_pep import DecisionAction
 from zt_engine.engine.policy_sazt import SAZTPolicyEngine
 from zt_engine.engine.session_risk import SessionRiskAccumulator
@@ -327,9 +335,12 @@ class TrustPipeline:
         scored["trust_session"] = session_trust
         scored["trust_fused"] = np.where(gates.mask, 0.0, session_trust)
         scored["risk"] = 1.0 - scored["trust_fused"]
-        # Ranking score for low-FPR curves: gated events sort first, ordered by their pre-gate
-        # session-accumulated evidence, so a hard gate never creates a block of tied max scores.
-        scored["risk_rank"] = np.where(gates.mask, 1.0 + (1.0 - session_trust), 1.0 - session_trust)
+        # Two-tier unsupervised ranking score for low-FPR curves (policy decisions are unchanged):
+        # structural zero-FPR policy violations sort in tier 2 ([2, 3]), statistical surge gates
+        # sort in tier 1 ([1, 2]), and ungated session-accumulated risks sort in tier 0 ([0, 1]).
+        base_rank = 1.0 - session_trust
+        tier = gate_rank_tier(gates.reason, getattr(self, "gate_val_rates", None))
+        scored["risk_rank"] = tier + base_rank
         return scored
 
     @staticmethod
@@ -419,19 +430,22 @@ class TrustPipeline:
         """Persist fitted models and thresholds (the bulky event frames are not saved)."""
         Path(path).parent.mkdir(parents=True, exist_ok=True)
         cache, self._ctx_scored = self._ctx_scored, None
+        ctx_frame, self._ctx_frame = self._ctx_frame, None
         m3 = self.models["m3_behavior"]
         fitted_frame, m3._fitted_frame = m3._fitted_frame, None
         fitted_cache, m3._fitted_cache = m3._fitted_cache, None
         try:
             torch.save(self, Path(path))
         finally:
-            self._ctx_scored, m3._fitted_frame, m3._fitted_cache = cache, fitted_frame, fitted_cache
+            self._ctx_scored, self._ctx_frame = cache, ctx_frame
+            m3._fitted_frame, m3._fitted_cache = fitted_frame, fitted_cache
 
     @classmethod
     def load(cls, path: str | Path) -> TrustPipeline:
         map_location = None if torch.cuda.is_available() else torch.device("cpu")
         pipe = torch.load(Path(path), map_location=map_location, weights_only=False)
         pipe._ctx_scored = None
+        pipe._ctx_frame = None
         m3 = pipe.models["m3_behavior"]
         m3._fitted_cache = None
         if m3.net is not None:
@@ -813,7 +827,13 @@ def ckpt_dir_check(base: Path, config: dict[str, Any]) -> Path:
     return base / config["outputs"]["checkpoints_dir"] / "trust_pipeline.pt"
 
 
-def run_mvp(config_path: str | Path, *, base_dir: str | Path = ".", skip_ablation_b: bool = False) -> dict[str, Any]:
+def run_mvp(
+    config_path: str | Path,
+    *,
+    base_dir: str | Path = ".",
+    skip_ablation_b: bool = False,
+    eval_checkpoint: bool = False,
+) -> dict[str, Any]:
     """Train + evaluate on the CERT subset, then zero-shot transfer to SPEDIA; write JSON/MD reports."""
     from zt_engine.etl.build_parquet import load_canonical
 
@@ -821,7 +841,7 @@ def run_mvp(config_path: str | Path, *, base_dir: str | Path = ".", skip_ablatio
     started = time.perf_counter()
     config = load_config(base / config_path if not Path(config_path).is_absolute() else config_path)
     primary_purge = bool(config.get("training", {}).get("purge_train_malicious", False))
-    do_ablation_b = bool(config.get("evaluation", {}).get("run_ablation_b", True)) and not skip_ablation_b
+    do_ablation_b = bool(config.get("evaluation", {}).get("run_ablation_b", True)) and not skip_ablation_b and not eval_checkpoint
     proc, out_cfg = config["processed_data"], config["outputs"]
     vocab_path = base / proc["vocab_maps_json"]
     out_dir = base / out_cfg["dir"]
@@ -838,12 +858,21 @@ def run_mvp(config_path: str | Path, *, base_dir: str | Path = ".", skip_ablatio
             topology = load_topology_source(base / full_parquet)
     print(f"[run_mvp] Loaded {len(cert):,} rows ({cert['subject_id'].nunique()} users). Preparing causal context & splits ...", flush=True)
     prepared = prepare_cert(cert, config, topology_source=topology)
-    resume = os.environ.get("ZT_RESUME") == "1"  # debugging aid: reuse the last fitted pipeline
-    print(f"[run_mvp] Fitting M1..M5 + val calibration (device={config['project'].get('device', 'auto')}, purge={primary_purge}) ...", flush=True)
-    pipe = TrustPipeline.load(ckpt_dir_check(base, config)) if resume else TrustPipeline(config).fit(prepared)
-    if not resume:
-        pipe.save(ckpt_dir_check(base, config))
-    print(f"[run_mvp] Primary fit done in {pipe.fit_seconds:.1f}s (device={pipe.models['m3_behavior'].device}). Evaluating CERT ...", flush=True)
+    ckpt_path = ckpt_dir_check(base, config)
+    resume = (os.environ.get("ZT_RESUME") == "1") or eval_checkpoint
+    if resume and ckpt_path.exists():
+        print(f"[run_mvp] Hot-loading saved checkpoint ({ckpt_path}) for fast re-evaluation (skipping fit & Ablation B) ...", flush=True)
+        pipe = TrustPipeline.load(ckpt_path)
+        pipe._ctx_frame = prepared.ctx
+        pipe._ctx_scored = None
+    else:
+        if resume:
+            print(f"[run_mvp] Warning: checkpoint not found at {ckpt_path}; falling back to full primary fit.", flush=True)
+            resume = False
+        print(f"[run_mvp] Fitting M1..M5 + val calibration (device={config['project'].get('device', 'auto')}, purge={primary_purge}) ...", flush=True)
+        pipe = TrustPipeline(config).fit(prepared)
+        pipe.save(ckpt_path)
+    print(f"[run_mvp] Primary model ready (fit_seconds={pipe.fit_seconds:.1f}s, device={pipe.models['m3_behavior'].device}). Evaluating CERT ...", flush=True)
 
     results = evaluate_cert(pipe, prepared)
     print("[run_mvp] Evaluating CERT -> SPEDIA transfer ...", flush=True)
@@ -854,8 +883,9 @@ def run_mvp(config_path: str | Path, *, base_dir: str | Path = ".", skip_ablatio
     results["zero_shot_cert_to_spedia"] = evaluate_zero_shot(pipe, spedia_scored)
 
     print("[run_mvp] Measuring online single-request latency & consistency ...", flush=True)
+    lat_kwargs = {"subjects": 4, "n_samples": 32} if (resume and eval_checkpoint) else {}
     results["latency"] = {
-        **measure_latency(pipe, prepared),
+        **measure_latency(pipe, prepared, **lat_kwargs),
         "batch_amortized_cert_ms_per_event": 1000.0 * pipe.batch_scoring_seconds / max(pipe.batch_scoring_events, 1),
         "batch_amortized_spedia_ms_per_event": 1000.0 * spedia_seconds / max(len(spedia_scored), 1),
     }

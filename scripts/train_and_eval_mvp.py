@@ -28,14 +28,24 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Skip the secondary purge=true/false refit (Ablation B) for faster local iteration.",
     )
+    parser.add_argument(
+        "--eval-checkpoint",
+        action="store_true",
+        help="Load the existing saved trust_pipeline.pt checkpoint and re-evaluate without re-training (falls back to fit if missing).",
+    )
     return parser.parse_args()
 
 
 def main() -> None:
     args = parse_args()
     config = load_config(args.config)
-    print(f"[train_and_eval_mvp] Config: {args.config} | device: {config['project'].get('device', 'auto')}")
-    results = run_mvp(args.config, base_dir=args.base_dir, skip_ablation_b=args.skip_ablation_b)
+    print(f"[train_and_eval_mvp] Config: {args.config} | device: {config['project'].get('device', 'auto')} | eval_checkpoint={args.eval_checkpoint}")
+    results = run_mvp(
+        args.config,
+        base_dir=args.base_dir,
+        skip_ablation_b=args.skip_ablation_b,
+        eval_checkpoint=args.eval_checkpoint,
+    )
     print(json.dumps({k: v for k, v in results.items() if k not in ("m3_feature_columns", "fusion_input_columns")}, ensure_ascii=False, indent=2, default=str))
 
 
