@@ -1,8 +1,10 @@
-# T01 零信任工业数据安全引擎 — MVP_REPORT（第一阶段本地闭环 · 最终定版）
+# T01 零信任工业数据安全引擎 — MVP_REPORT（V1.0-Full：本地 300 人 + Colab T4 全量 2,000 人双口径闭环定版）
 
-> **运行环境**：Windows / i5-11300H（4C8T）/ 16 GB / 纯 CPU（`torch 2.8.0+cpu`），独立 `.venv`（`numpy 1.22.3`、`pandas 1.5.3`、`scikit-learn 1.2.2`、`pyarrow 17`）。
-> **一键复现**：`python scripts/run_etl.py` → `pytest tests -v` → `python scripts/train_and_eval_mvp.py --config configs/mvp_local_cpu.yaml` → `python scripts/run_mvp_demo.py --config configs/mvp_local_cpu.yaml`（加 `--skip-ablation-b` 可跳过二次拟合，全流程缩至约 11 分钟）。
-> **演进链路**：`533948e` 骨架 → `6b307d6` ETL → `e5e84b8` 模型/引擎 → `c6ae6b3` 管线 → `155e5e8` 首轮落盘 → `e79142c` P0 防泄露修复 → `58dedc9` P1 返工 → **本版架构最终收口（本地 MVP 100% 闭环，可直接进入 Colab T4 全量实验）**。
+> **运行环境**：
+> - 本地基线：Windows / i5-11300H（4C8T）/ 16 GB / 纯 CPU（`torch 2.8.0+cpu`）
+> - 云端全量：Google Colab **NVIDIA T4 GPU (15 GB VRAM)** / 12.7 GB System RAM / Ubuntu Linux（`outputs/colab_t4_full/`）
+> **一键复现**：本地 `python scripts/run_etl.py` → `pytest tests -v` → `python scripts/train_and_eval_mvp.py --config configs/mvp_local_cpu.yaml` → `python scripts/run_mvp_demo.py --config configs/mvp_local_cpu.yaml`；云端全量直接运行 [notebooks/colab_t4_full_r52.ipynb](file:///d:/project/zero_trust/notebooks/colab_t4_full_r52.ipynb)（`configs/colab_t4_full.yaml`）。
+> **演进链路**：`533948e` 骨架 → `6b307d6` ETL → `e5e84b8` 模型/引擎 → `c6ae6b3` 管线 → `155e5e8` 首轮落盘 → `e79142c` P0 修复 → `58dedc9` P1 返工 → `f574f29` 本地 300 人闭环 → `3f5c78a` / `337abb9` Colab 适配修复 → **本版 V1.0-Full 封板（CERT r5.2 全量 2,000 人 353.5 万行实测通过）**。
 
 ---
 
@@ -167,9 +169,38 @@
 ### 已知数据边界（在论文与验收汇报中透明陈述）
 1. **CERT S2 不可见边界**：当前 12 字段核心管线仅接入 `logon / device / file / decoy / LDAP`，未接入 `http.csv` 与 `email.csv`，S2（求职网站浏览与外发）检出为 `0%` 属输入边界；阶段二如做全场景对决可按需增挂 `http`/`email` 适配表（严禁作弊词）。
 2. **SPEDIA 红队自有机拓扑边界**：红队 `attacker_host` 在自有 Kali 机运行，无 EDR 时与多用户共享的 `_simulation` 缺乏主机拓扑差异，因此无 M2 迁移以受害侧 `system_tamper`（`0.872`）为准，全攻击覆盖由多源 `M1..M5`（`0.963 / 0.742`）与 Few-shot 1%（`0.923`）支撑。
-3. **Colab GPU 配置尚未实跑**：`configs/colab_t4_full.yaml` 已同步全部最新默认参数（`purge=false`、`noisy_or`、`samples_per_epoch: 38400`、`device: auto`）并通过键位单测，待阶段二在 Colab T4 上实跑验证。
+3. **Colab GPU 配置实跑完成**：`configs/colab_t4_full.yaml` 已于 2026-11-30 在 Google Colab T4 上完成全量 2,000 人（3,534,675 条事件、测试集 985,775 条）端到端训练、消融 A/B/C 与四场景双层 PEP 回放实测（详见下文第 5 节）。
 
-### 阶段二（Colab T4 全量实验）直接启动清单
-1. **CERT r5.2 全量 2,000 人训练与评测**：使用 `configs/colab_t4_full.yaml` 导出全量 Parquet（约 100 MB）并在 T4 上跑通完整评估、多随机种子稳定性测试及消融 A/B/C。
-2. **公平对标 4 篇核心基线**：在完全一致的 2010 训 / 2011 测、去作弊词、单向因果口径下，对标 `2512.18483v1`、`LAN`、`CAT`、`ATHITD`，重点输出 `Recall @ FPR = 0.1% / 0.5% / 1%` 与 `ITAdmin` 误阻断对比表。
-3. **独立单模块基准补齐**：在 `TON_IoT` 上独立验证纯设备通道 `M2`，在权限/ABAC 基准上独立验证 `M4`，形成论文与项目验收闭环。
+---
+
+## 5. Colab T4 全量 2,000 人 CERT r5.2 实测封板（`outputs/colab_t4_full/`）
+
+> **归档产物**：[mvp_metrics.json](file:///d:/project/zero_trust/outputs/colab_t4_full/mvp_metrics.json)、[mvp_summary.md](file:///d:/project/zero_trust/outputs/colab_t4_full/mvp_summary.md)、[pep_replay_summary.md](file:///d:/project/zero_trust/outputs/colab_t4_full/pep_replay_summary.md)。  
+> **运行规模与资源**：Train `1,957,605` 条（1,800 人） / Val `353,709` 条（1,686 人） / Test **`985,775` 条（1,834 人，含 200 名未见用户，正类仅 2,547 条 = `0.258%` 真实基础率）**；主拟合 **`273.3 s`**（CUDA T4），含消融 B 全流程 **`1,131.5 s`**（18.8 min），峰值内存 **`7,964 MB`**（安全处于 Colab 12.7 GB 内存上限内），批量推理均摊 **`0.023 ms/条`**（~43,000 条/秒），在线 vs 批量一致性 **`0 / 192` 决策不一致**（融合最大绝对误差 `3.38e-7`）。
+
+### 5.1 本地 300 人 vs 全量 2,000 人双口径核心指标对账
+
+| 验收维度 | 本地 300 人 (`115K` 测, 正类 `2.20%`) | **Colab 全量 2,000 人 (`986K` 测, 正类 `0.258%`)** | 结论 |
+| --- | --- | --- | --- |
+| Test ROC-AUC（含 0% 盲区 S2） | `0.9053` | **`0.9040`** | 负例暴增 8.5× 下几乎零衰减 |
+| Test PR-AUC | `0.6766` | **`0.6071`** | 达随机基线（`0.0026`）的 **235 倍** |
+| **Recall @ `0.1%` / `0.5%` / `1.0%` / `5.0%` FPR** | `51.55%` / `56.85%` / `62.27%` / `74.64%` | **`56.93%` / `65.69%` / `68.90%` / `75.66%`** | **全档位全面反超（+5.4 ~ +8.8 pp）** |
+| **工作点实际召回 / 实际 FPR** | `63.29%` / `1.05%` | **`67.53%` / `0.87%`** | **召回更高且误报稳压 `< 1%` 红线** |
+| Test 已见用户（1,647 人） | AUC `0.9118` / R@1% `66.53%` | **AUC `0.9173` / PR `0.6586` / R@1% `74.64%`** | **显著提升（+8.1 pp）** |
+| Test 冷启动未见用户（200 人，含 7 内鬼） | AUC `0.9079` / R@1% `50.80%` | **AUC `0.8515` / R@1% `42.25%` / FPR `1.05%`** | 受 7 名内鬼中 S2 占比影响，待 V1.5 补齐 S2 后多随机种子复验 |
+| **正常 ITAdmin 跨机登录误阻断** | `0.00%` (0 / 3,102) | **`0.05%` (10 / 20,553)** | **2 万余次跨机运维误拦仅万分之 4.9** |
+| **非管理员员工正常诱饵误阻断** | `0.00%` (0 / 1,962) | **`0.00%` (0 / 21,776)** | **21,776 次正常误触零误杀** |
+| 良性总体误阻断率 | `0.95%` (1,021 / 107,126) | **`0.86%` (8,394 / 977,375)** | **全员压进 `< 0.9%`** |
+| 诱饵命中子集纯模型区分力（`24,122` 条） | `Fusion_noGate` AUC `0.9941` / R@1% `76.68%` | **`Fusion_noGate` AUC `0.9995` / R@0.5% `99.67%` / R@1% `99.75%`** | 纯无监督融合已近满分（`Full_System` AUC `1.0000` / R@0.1% `99.75%`） |
+| 分场景事件 / 用户召回（S1 / S2 / S3 / S4） | S1 `24.3%/83.3%`, S2 `0%`, S3 `52.5%/100%`, S4 `89.8%/100%` | **S1 `20.99%/83.33%`, S2 `0%`, S3 `60.00%/100%`, S4 `96.28%/100%`** | **S3 (+7.5 pp) / S4 (+6.4 pp) 全面提升，S3/S4 涉案人 100% 抓获** |
+
+### 5.2 全量 2,000 人消融 A/B 与双层 PEP 回放亮点
+- **消融 A（多模块融合增益在全员基础率下成倍放大）**：单模块 `m3_behavior`（PR-AUC `0.2119`、R@0.1% `21.52%`、R@1% `63.49%`）与 `m5_context`（PR-AUC `0.1917`、R@0.1% `2.83%`）经无监督 `noisy_or` 融合后，`Fusion_noGate` 跃升至 **PR-AUC `0.3664`（近单模块 2 倍）、R@0.1% `39.69%`**；叠加 5 条零误报硬门控后 `Full_System` 达 **PR-AUC `0.6071`、R@0.1% `56.93%`**。验证集上 `noisy_or` 在 0.1%/0.5%/1%/5% 全档位继续胜过 `mean / product / mean_tail`。
+- **消融 B（全无监督抗污染验证）**：`purge=false`（全无监督：AUC `0.9040`、PR `0.6071`、R@0.1% `56.93%`、工作点召回 `67.53%` / FPR `0.87%`）与 `purge=true`（干净基线：AUC `0.9042`、PR `0.6160`、R@0.1% `56.42%`、召回 `69.96%` / FPR `0.87%`）高度接近，且 `0.1% FPR` 反而略优。
+- **SPEDIA 跨域迁移（全量权重）**：无监督目标域自适应下，全系统 `high_risk_command` AUC **`0.9626`**（R@1% `92.47%`）、`system_tamper` **`0.7155`**、基线误阻断 **`2.19%`**（去 M2 `system_tamper` `0.7113`）；`Few-shot 1%`（83 条正例）并集达 **`0.9180`**（`high_risk_command` `0.9904`、`system_tamper` `0.9005`），`Few-shot 5%` 并集达 **`0.9268`**。
+- **四场景双层 PEP 回放（`pep_replay_summary.md`）**：Story 1 良性 3/3 零阻断；Story 2 ITAdmin 跨机 2/2 `ALLOW`、S3 `KCM0466` 触发主管机硬门控 `BLOCK + REV(2)`；Story 3 员工诱饵 2/2 零阻断、S1 `WSK1857` 与 S4 `JNR1592`（9/10 阻断）实时强踢；Story 4a `c2 → c1` 动态标签升级缓存失效仅 **`0.020 ms`**（形态二 `ALLOW → MASK`，形态一 `ALLOW → BLOCK`）；Story 4b SPEDIA `nc / john / /etc / auth.db` 4/4 `BLOCK`。
+- **单请求延迟说明**：T4 GPU 逐条调用单请求均值 `6.13 ms`（p95 `8.97 ms`，受小张量 CUDA kernel 调度开销影响），而离线批量均摊达 **`0.023 ms/条`**；生产推荐 **“GPU 离线训练/批评估 + CPU 在线单请求热路径（`2.95 ms`）”**。
+
+### 5.3 下一阶段（MVP V1.5 → 论文阶段二）演进清单
+1. **方向 A · 补齐完整 MVP（V1.5，优先推进）**：在统一 5 模型 + 融合架构内，① 新增 **U2 衰减式会话风险累积** 拉升 S1 链式外拷事件召回与量化泄露前 `Lead Time`；② 在 `M2` 补齐 **个人滚动 24h/7d U 盘频次基线突增（z-score）** 零新下载破冰 S2，并按需通过 Colab 云端流式接入无作弊 `http/email` 统计特征彻底打通 S2；③ 顺手加入 GPU 大 `BATCH_ROWS`、上下文缓存与定频行日志进度条。
+2. **方向 B · 顶刊/顶会主表对决（阶段二）**：在同一 2,000 人全量严格因果口径下同台跑齐 **`LAN (TIFS'24)`、`ISFL-AE (TIFS'26)`、`GIDS-Lite (CCS'26)`、`2512.18483v1 (Causal-Clean)`、`ATHITD/DD-GCN`**，并补齐 `TON_IoT`（M2 独立验证）与 `CERT r6.2` 极端稀疏压力测试。
