@@ -1,7 +1,9 @@
-# 中心化零信任工业数据安全引擎（初始架构 V1.0）：被测系统动态异构权限关系图与系统总体设计
+# 中心化零信任工业数据安全引擎（架构演进 V2.0）：动态异构图、MVP 闭环与顶会级架构升级方案
 
 > [!NOTE]
-> **系统边界总览**：我们的系统（**T01 中心化零信任数据安全引擎**）是顶层统一的安全监测与动态决策大脑；**被监控工业业务系统**内部包含多类管理员、普通业务用户、现场产线操作员与远程外包运维，他们之间的权限关系、横向交互以及对三级工业数据的访问行为共同构成一张动态异构图，受 T01 持续监测并经 T02 实施动态数据安全防护。
+> **版本演进说明（V1.0 → V2.0）**：
+> - **第 1–5 节** 保留初始 V1.0 顶层建模、T01+T02 双层 PEP 协议与第一阶段本地 300 人 MVP 基础路线（**阶段一 MVP 现已 100% 落地并验收闭环**，实测报告见 [MVP_REPORT.md](file:///d:/project/zero_trust/MVP_REPORT.md)：36 项防泄露单测全过、纯 CPU 单请求 `2.95 ms`、全无监督 Test AUC `0.9053` / 可见三场景 `0.9922`、ITAdmin 跨机误阻断 `0.00%`、CERT → SPEDIA 跨平台迁移跑通）；
+> - **新增第 7–8 节** 全面吸收 2022–2026 年顶会/顶刊全景矩阵（[literature_analysis_matrix.md](file:///d:/project/zero_trust/literature_analysis_matrix.md) V3.1 一手全文核验版，含 `ACM CCS'26 GIDS-Eval`、`IEEE TIFS'26 ISFL-AE`、`USENIX Sec'26 Facade & Context Contamination (LogInject)`、`NDSS'26 ENTENTE & CAT`、`IEEE TIFS'23 SysFlow & DD-GCN`、`IEEE TDSC'24 GraphCH & '23 LADOHD`、`arXiv'26 BTCE & Signal Decomposition`），将其转化为 **MVP V1.5 / 阶段二具体代码级架构升级方案** 与 **顶会/顶刊论文四大核心着力点**。
 
 ---
 
@@ -186,3 +188,82 @@ flowchart LR
 - 人类用户（尤其是管理员 vs 普通用户）委托 Agent 时的权限交集与天花板截断；
 - 多级委托链防越权放大与级联撤销；
 - 面向间接提示注入（Prompt Injection）的工具调用意图漂移（Policy Drift）检测。
+
+---
+
+## 七、吸收 2023–2026 顶会前沿的 MVP 架构升级方案（V1.0 已落地 → V1.5 演进设计）
+
+在完成第一阶段本地 300 人 MVP 闭环（[MVP_REPORT.md](file:///d:/project/zero_trust/MVP_REPORT.md)，提交 `f574f29`）并完成 [literature_analysis_matrix.md](file:///d:/project/zero_trust/literature_analysis_matrix.md) V3.1 的全领域顶会/顶刊一手全文五维审计后，我们将前沿启发**精准拆解为 6 项可落地的代码级架构升级**，形成“前端轻量因果评估 + 中台序贯风险累积与抗稀释融合 + 后端系统流双层控权 + 旁路防注入审计”的完整体系。
+
+### 7.1 升级总图（检测—决策—控权三位一体收敛）
+
+```mermaid
+flowchart LR
+    subgraph FRONT["前端：轻量严格因果评估层 (< 3 ms, 零LLM)"]
+        direction TB
+        SCH["统一12字段Schema + 无作弊http/email统计扩展\n(严禁关键词与协议捷径)"]
+        M1245["M1身份 / M2纯设备 / M4分级匹配 / M5分班熵+快速IF\n(存在/强度解耦 · 闲置低置信)"]
+        M3["M3严格因果双路GCN + 单向GRU + 角色原型对比\n(零拷贝_RingTensor缓存 · 对标GIDS-Lite/ISFL-AE)"]
+        SCH --> M1245 & M3
+    end
+
+    subgraph MID["中台：抗稀释融合 + 泄露前序贯累积层"]
+        direction TB
+        FUS["无监督置信度加权 noisy_or 融合 + 5条零误报硬门控"]
+        ACC["[V1.5新增] 衰减式会话风险累积器 (借鉴BTCE)\n打通链式外拷 · 量化泄露前Lead Time"]
+        FUS --> ACC
+    end
+
+    subgraph BACK["后端：SysFlow式双层PEP + SA-ZT灰度控权"]
+        direction TB
+        POL["灰度分级策略: ALLOW → MASK/STEP_UP/只读降级 → BLOCK+REVOKE\n(解决概率AI误报直连控权痛点)"]
+        PEP["外层T02硬件流表 (0.024ms缓存撤销) + 内层数据代理脱敏"]
+        POL --> PEP
+    end
+
+    subgraph SIDE["旁路拓展：防LogInject注入审计 & 联邦预留"]
+        direction TB
+        AUD["后台LLM复核 (RedChronos/Confront-LLM)\n仅接收脱敏结构化证据+原因码 (FIDES完整性隔离)"]
+        FED["多厂区联邦预留 (ENTENTE): 图草图 + ACS + 梯度裁剪"]
+    end
+
+    M1245 & M3 --> FUS
+    ACC --> POL
+    ACC -.->|"仅输出结构化证据(禁原始文本)"| AUD
+    PEP -.->|"执行回执 + 标签升级失效"| SCH
+```
+
+### 7.2 六项具体代码级升级清单（逐项对应顶会依据与落盘模块）
+
+| 升级项 | 顶会/顶刊灵感来源 | 解决的真实痛点 | 具体设计与落盘代码模块 | 预期量化收益 |
+| --- | --- | --- | --- | --- |
+| **U1. 坚守轻量混合架构 + 极简对照组验证** | **`GIDS-Eval / Lite`** (ACM CCS'26)<br>**`ISFL-AE`** (IEEE TIFS'26, CPU `0.189 ms` 但按人建解码器致冷启动失效)<br>**`Facade`** (USENIX Sec'26)<br>**`Signal Decomposition`** (arXiv:2602.11019, 揭露 S3 AUC `0.9836`→PR `0.2318`) | 避免“盲目加深 GNN 却在实时性和 0.1% FPR 崩盘”；规避 `ISFL-AE` 按员工独立解码器的新用户冷启动盲区与会话/天级事后聚合延迟 | 保留并固化当前纯 CPU `2.95 ms` 增量缓存（[online.py](file:///d:/project/zero_trust/src/zt_engine/online.py)）、闲置低置信度（[m1_identity.py](file:///d:/project/zero_trust/src/zt_engine/models/m1_identity.py), [m2_device.py](file:///d:/project/zero_trust/src/zt_engine/models/m2_device.py)）与 `M3` 角色原型对比（归纳支持未见新员工）；**阶段二新增 `GIDS-Lite` 无编码器极简基线与 `ISFL-AE` 轻量自编码基线**，以 `PR-AUC + R@≤1% FPR` 证实各组件正增益 | 证明轻量混合架构在 `< 5 ms`、未见新员工冷启动与 `FPR ≤ 0.1%` 下同时战胜重型图网络与纯浅层基线 |
+| **U2. 中台新增“衰减式会话风险累积器” + 泄露前预警指标** | **`BTCE`** (arXiv:2609.03096, 泄露前序贯证据漂移与提前干预) | 当前逐事件打分对 S4（89.8%）极强，但对 S1（先深夜登录、插 U 盘，随后逐条 `File_Read` 外拷）的单条读取召回仅 `24.3%`（尽管用户召回已达 `83.3%`） | 在 [fusion.py](file:///d:/project/zero_trust/src/zt_engine/engine/fusion.py) 与 [online.py](file:///d:/project/zero_trust/src/zt_engine/online.py) 新增严格因果的**会话级衰减积分**：$R^{\text{sess}}_t = \max\bigl(r_t,\; \gamma^{\Delta t} R^{\text{sess}}_{t-1} + \eta \cdot \mathbb{I}[r_t > \tau_{\text{mild}}] r_t\bigr)$（登出/会话切换清零，仅看过去）；在 [metrics.py](file:///d:/project/zero_trust/src/zt_engine/eval/metrics.py) 新增 **`Pre-Exfiltration Lead Time`（首次阻断早于外传/植入的时间提前量）** | 预计将 S1 事件召回由 **`24.3%` 提至 `55%–65%+`**，且可量化证明在真正泄密前数分钟～数小时实现提前拦截 |
+| **U3. 补齐“零作弊词” `http / email` 统计适配器** | **`CATE`** (*C&S* '24, 统计+序列融合)<br>反面警示：**`2512.18483v1`** 关键词作弊 & **`ARGUS`** (S&P'24) 协议过滤捷径 | 本地 MVP 未接 `http.csv / email.csv`，导致占测试正例 **23.7%（604 条）的 Scenario 2 处于输入盲区**，直接把全场景 AUC 从可见三场景的 `0.9922` 拉低至 `0.9053` | 在 [cert_r52.py](file:///d:/project/zero_trust/src/zt_engine/etl/cert_r52.py) 增加可选 `include_web_email: true` 分支，**严禁读取任何 URL 域名黑名单或正文明文关键词**，仅抽取跨平台通用行为统计量：外域访问突增率、首次访问外部域名熵、外部收件人占比、非工时附件体积分位；保留 4 表轻模式与 6 表全模式双口径报告 | 消除 23.7% 的 S2 盲区，预计全场景总体 ROC-AUC 由 **`0.905` 跃升至 `0.96+`**、全场景 R@5% 突破 **`90%+`** |
+| **U4. 顶会级“挤水分”严苛评测协议（全员基础率 + 抗投毒/掩护边压测）** | **`GIDS-Eval`** (ACM CCS'26, EG1–EG9)<br>**`ARGUS`** (S&P'24, 5条投毒边AP腰斩)<br>反面警示：**`Alghamdi`** (arXiv'26, 仅抽 99 恶意人掩盖真实 FPR) | 彻底杜绝审稿人关于“300 人子集是否稀释不足”、“是否存在隐蔽泄露”、“面对少量投毒或掩护行为是否崩盘”的质疑 | ① 在 Colab T4 上跑通 **CERT r5.2 全量 2,000 人（99 内鬼 + 1,901 正常员工）** 与 **CERT r6.2（5 内鬼 / 4,000 人极端稀疏）**，完整输出 **`FPR ∈ {0.01%, 0.1%, 0.5%, 1.0%}`** 召回表；<br>② 同一去作弊词、严格单向因果口径重跑 **`2512.18483v1` / `LAN` / `DD-GCN` / `ATHITD` / `ISFL-AE` / `GIDS-Lite`**；<br>③ 升级消融 B，增加 **训练污染压测（$K=5, 50, \text{All}$ 投毒）** 与 **推理期掩护边规避压测（插入 2–10 条正常掩护操作）** | 彻底免疫顶会审稿人最尖锐的抽样偏差、协议捷径与对抗脆弱性质疑 |
+| **U5. 双层 PEP 升级为 `SysFlow` 同构控制面 + 概率 AI 灰度处置机制** | **`SysFlow`** (IEEE TIFS'23, 内核重定向 `2.0 μs` / 万级规则改写 `1.2–2.0 ms` / 宏损耗 `1–1.6%`)<br>**`SA-ZT`** (2026, 物理后果感知防误停产) | `SysFlow` 缺 AI 行为大脑，且当上游接入有 `0.1%–1%` 误报的概率 AI 检测器时，直接硬封禁存在误伤核心产线风险 | 在 [policy.py](file:///d:/project/zero_trust/src/zt_engine/engine/policy.py) 与 [pep_mock.py](file:///d:/project/zero_trust/src/zt_engine/engine/pep_mock.py) 显式对齐 `SysFlow` 的控制面/数据面分离协议，建立四档可逆灰度处置阶梯：**低风险 `ALLOW` → 轻度偏离 `MASK` / `STEP_UP_AUTH` → 本机只读降级 `READONLY_DOWNGRADE`（防停产） → 高危/硬门控 `BLOCK + REVOKE`（`0.024 ms` TTL 缓存撤销）**，补齐 `TON_IoT` 对 `M2` 的独立设备单测 | 补全全领域唯一缺口的“AI 概率评估 → 灰度零信任系统流执行”端到端闭环 |
+| **U6. 课题 3.4 旁路 LLM 审计防 `LogInject` 注入加固 + 多厂区联邦预留** | **`Context Contamination / LogInject`** (USENIX Sec'26, 88.2% 单条注入 / 76.4% 跨日志拼接 / 缓解后仍残留 8.4%)<br>**`FIDES`** (Microsoft'25, 完整性污点隔离)<br>**`Confront-LLM`** (COLING'25)<br>**`ENTENTE`** (NDSS'26, `1.94 MB`/轮 + 抗投毒 `SR ≤ 9.30%`) | 若后续为增强可解释性把原始日志直接送入 LLM，即便叠加 4 层缓解仍残留 8.4% 提示注入漏洞；跨厂区部署则面临日志不能出域的合规难题 | ① **前台在线路径 100% 零 LLM**；后台 LLM 审计助手（课题 3.4）建立**结构化隔离网关**：严禁输入原始文件名/URL/邮件正文等低完整性字段，仅喂入 T01 输出的数值分数、受控枚举原因码与脱敏图拓扑摘要（按 `FIDES` 机密性/完整性双标签校验）；<br>② 架构接口层预留 `ENTENTE` 跨厂区联邦扩展点（仅交换模型参数与良性分位草图，叠加自适应贡献缩放与梯度裁剪） | 既收获 LLM 解释可读性，又从架构级根除 `LogInject` 提示注入与日志合规出域风险 |
+
+---
+
+## 八、基于完整 30 篇文献矩阵的顶会/顶刊论文着力点蓝图
+
+结合 [literature_analysis_matrix.md](file:///d:/project/zero_trust/literature_analysis_matrix.md) V3.1 的一手全文五维审计矩阵，我们的目标论文（瞄准 **IEEE TIFS / IEEE TDSC / NDSS / ACM CCS / Computers & Security** 等级）已具备极其清晰、互为支撑的 **4 大硬核创新着力点** 与 **5 张核心实验主表**：
+
+### 8.1 论文四大核心贡献点（Contributions，直击领域空白）
+1. **贡献 1 · 实证揭示并终结“高 AUC 幻觉”与“检测—控权割裂”**：
+   - 基于全量 CERT r5.2（69,786 次合法跨机运维、78,046 次正常诱饵误触）与对最新双图代表作 `2512.18483v1` 的原文/源码级穿透审计，结合 `GIDS-Eval` (CCS'26) 第一性原理框架，提出面向工业零信任的 **5 项硬约束评测基准**（全员基础率低误报、单事件流式时延、严格单向因果、无作弊/抗污染鲁棒、分级控权闭环）。
+2. **贡献 2 · 跨平台统一 Schema + 双速严格因果动态异构图（`< 3 ms` 实时在线）**：
+   - 设计剥离一切作弊词的 12 字段跨平台通用表征，构建“宏观组织/专属终端/分级资产缓存 + 微观严格单向因果双路 GCN + 单向 GRU + 角色原型对比”双速引擎，配合零拷贝增量环形缓存实现 **纯 CPU `2.95 ms` 单请求响应**（破解 `GIDS-Eval` 揭露的图检测器 `0/18` 实时困局），并在 CERT r5.2 → SPEDIA（真实 Linux/Wazuh）上验证零结构改动迁移能力。
+3. **贡献 3 · 抗稀释主观逻辑无监督融合 + 泄露前序贯风险累积 + 零误报硬门控**：
+   - 针对多源信号稀疏与尺度不齐问题，提出“闲置低置信度 + 无监督尾生存概率 `noisy_or` 融合 + 验证零误报硬门控 + 衰减式会话风险累积”，在 **零训练标签、零验证攻击标签** 下全面超越单模型，突破 `0.1% / 1% FPR` 召回悬崖（实现 `ITAdmin` 跨机误阻断 `0.00%`、非管理员诱饵误阻断 `0.00%`）并将处置窗口前移至泄露发生前（量化 `Lead Time`）。
+4. **贡献 4 · 分级标签驱动的 `SA-ZT` 双层 PEP 灰度控权与防注入旁路审计闭环**：
+   - 打通“检测评估（T01）→ 外层硬件流表网关（T02）+ 内层数据代理”的双层可编程控权闭环（补齐 `SysFlow` 缺失的 AI 行为大脑与概率误报灰度降级），验证外部标签 $c_2 \to c_1$ 升级 **`0.024 ms`** 缓存即时撤销、形态一防保护落空保守降级，以及防 `LogInject` 注入的结构化旁路审计设计。
+
+### 8.2 顶会级 5 张核心实验表规划（阶段二 Colab T4 直接对标执行）
+- **Table 1（主对决表 · 同口径公平打靶）**：CERT r5.2 全量 2,000 人（+ r6.2 极端稀疏 4,000 人）下，同一“去作弊词 + 严格 2010 训/2011 测 + 单向因果”口径对比：`2512.18483v1 (Causal-Clean)`、`LAN`、`DD-GCN`、`ATHITD`、`ISFL-AE`、`GIDS-Lite` vs **我方 T01**，重点报告 `PR-AUC`、`R@0.01%/0.1%/0.5%/1% FPR`、`ITAdmin 跨机误阻断`、`单请求延迟 (ms)` 与 `Pre-Exfiltration Lead Time`。
+- **Table 2（精细消融表 · 验证每个设计非玄学）**：`M1..M5` 单模块 → 算术均值 vs 无监督 `noisy_or`（闲置低置信开关）→ 是否开启会话风险累积（U2）→ 是否开启硬门控 → 4 表轻模式 vs 无作弊 6 表全模式（U3）→ `GIDS-Lite` 对照。
+- **Table 3（跨数据集泛化与冷启动表）**：CERT r5.2 → SPEDIA（Strict Zero-shot / 无监督目标域自适应 / Few-shot 1%, 5%，分“去 M2 受害侧篡改”与“全 M1..M5”）+ CERT 冷启动未见用户（Unseen Users）+ `TON_IoT` 设备通道独立单测。
+- **Table 4（对抗鲁棒与抗污染压力测试表）**：训练期混入 $K=5, 50, \text{All}$ 恶意污染样本（对比 `ARGUS` 5 条边即腰斩）+ 推理期掩护边规避攻击（模仿 `GIDS-Eval` EG6 插入 2–10 条良性掩护动作）+ 旁路审计防 `LogInject` 注入对照。
+- **Table 5（双层 PEP 系统开销与工业闭环表）**：单请求时延分布（p50/p95/p99）、内存占用、标签 $c_2 \to c_1$ 升级缓存失效时延（`0.024 ms`）、形态一 vs 形态二防保护落空与 `SA-ZT` 本机只读优雅降级业务中断对比。
+

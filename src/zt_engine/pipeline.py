@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import json
 import os
 import time
@@ -189,6 +190,9 @@ class TrustPipeline:
         self._ctx_frame, self._ctx_scored = prepared.ctx, None
         val_scored = self.score_trust(prepared.splits.val, reuse_ctx=True)
         self._calibrate(val_scored)
+        # Release cached training frame/arrays once fit + reference calibration have completed.
+        self.models["m3_behavior"]._fitted_frame = None
+        self.models["m3_behavior"]._fitted_cache = None
         self.fit_seconds = time.perf_counter() - started
         return self
 
@@ -396,9 +400,13 @@ class TrustPipeline:
 
     @classmethod
     def load(cls, path: str | Path) -> TrustPipeline:
-        pipe = torch.load(Path(path), weights_only=False)
+        map_location = None if torch.cuda.is_available() else torch.device("cpu")
+        pipe = torch.load(Path(path), map_location=map_location, weights_only=False)
         pipe._ctx_scored = None
-        pipe.models["m3_behavior"]._fitted_cache = None
+        m3 = pipe.models["m3_behavior"]
+        m3._fitted_cache = None
+        if m3.net is not None:
+            m3.device = next(m3.net.parameters()).device
         return pipe
 
 
@@ -776,32 +784,75 @@ def run_mvp(config_path: str | Path, *, base_dir: str | Path = ".", skip_ablatio
     do_ablation_b = bool(config.get("evaluation", {}).get("run_ablation_b", True)) and not skip_ablation_b
     proc, out_cfg = config["processed_data"], config["outputs"]
     vocab_path = base / proc["vocab_maps_json"]
+    out_dir = base / out_cfg["dir"]
+    out_dir.mkdir(parents=True, exist_ok=True)
+    ckpt_dir = base / out_cfg["checkpoints_dir"]
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+
+    print(f"[run_mvp] Loading CERT ({proc['cert_parquet']}) ...", flush=True)
     cert = load_canonical(base / proc["cert_parquet"], vocab_path)
     topology = None
     if config.get("context", {}).get("owner_fit_scope", "full_train") == "full_train":
         full_parquet = proc.get("cert_full_parquet", proc["cert_parquet"])
         if Path(proc["cert_parquet"]).name != Path(full_parquet).name:
             topology = load_topology_source(base / full_parquet)
+    print(f"[run_mvp] Loaded {len(cert):,} rows ({cert['subject_id'].nunique()} users). Preparing causal context & splits ...", flush=True)
     prepared = prepare_cert(cert, config, topology_source=topology)
     resume = os.environ.get("ZT_RESUME") == "1"  # debugging aid: reuse the last fitted pipeline
+    print(f"[run_mvp] Fitting M1..M5 + val calibration (device={config['project'].get('device', 'auto')}, purge={primary_purge}) ...", flush=True)
     pipe = TrustPipeline.load(ckpt_dir_check(base, config)) if resume else TrustPipeline(config).fit(prepared)
     if not resume:
         pipe.save(ckpt_dir_check(base, config))
+    print(f"[run_mvp] Primary fit done in {pipe.fit_seconds:.1f}s (device={pipe.models['m3_behavior'].device}). Evaluating CERT ...", flush=True)
 
     results = evaluate_cert(pipe, prepared)
+    print("[run_mvp] Evaluating CERT -> SPEDIA transfer ...", flush=True)
     spedia_started = time.perf_counter()
     spedia = load_canonical(base / proc["spedia_parquet"], vocab_path, dataset_key="spedia")
     spedia_scored = pipe.score_spedia(spedia)
     spedia_seconds = time.perf_counter() - spedia_started
     results["zero_shot_cert_to_spedia"] = evaluate_zero_shot(pipe, spedia_scored)
+
+    print("[run_mvp] Measuring online single-request latency & consistency ...", flush=True)
+    results["latency"] = {
+        **measure_latency(pipe, prepared),
+        "batch_amortized_cert_ms_per_event": 1000.0 * pipe.batch_scoring_seconds / max(pipe.batch_scoring_events, 1),
+        "batch_amortized_spedia_ms_per_event": 1000.0 * spedia_seconds / max(len(spedia_scored), 1),
+    }
+    results["topology_fit"] = {k: v for k, v in prepared.artifacts.items() if k in ("fit_scope", "fit_users", "fit_rows", "fit_split")} | {
+        "owned_hosts": len(prepared.artifacts["owner_pc_map"]),
+        "host_owner_known_rate": float(prepared.ctx["host_owner_known"].mean()),
+    }
+    results["fusion"] = {**pipe.fusion_report, "comparison_on_val": pipe.fusion.comparison}
+    results["m3_feature_columns"] = pipe.m3_feature_columns()
+    results["fusion_input_columns"] = pipe.fusion_input_columns()
+    results["device"] = str(pipe.models["m3_behavior"].device)
+    results["torch_threads"] = torch.get_num_threads()
+
+    # Persist primary checkpoint and replay inputs *before* Ablation B so nothing is lost on timeout
+    # and large primary DataFrames can be released before the secondary fit (keeps Colab T4 RAM safe).
+    pipe.save(ckpt_dir / "trust_pipeline.pt")
+    prepared.ctx.to_parquet(ckpt_dir / "replay_context.parquet", compression="zstd")
+    spedia_scored.to_parquet(ckpt_dir / "replay_spedia_scored.parquet", compression="zstd")
+    del spedia, spedia_scored
+
     # Table B: compare fully unsupervised (purge=False) vs Clean-Baseline (purge=True).
     primary_summary = purge_summary(
         results["test"], results["test_false_block_rates"],
         results["test_policy_guard_off"], results["false_block_rates_guard_off"],
     )
+    pipe._ctx_scored = None
+    pipe._ctx_frame = None
+    del prepared
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
     if do_ablation_b and not resume:
+        alt_prepared, alt_pipe = None, None
         try:
             alt_purge = not primary_purge
+            print(f"[run_mvp] Running Ablation B secondary fit (purge_train_malicious={alt_purge}) ...", flush=True)
             alt_config = {**config, "training": {**config.get("training", {}), "purge_train_malicious": alt_purge}}
             alt_prepared = prepare_cert(cert, alt_config, topology_source=topology)
             alt_pipe = TrustPipeline(alt_config).fit(alt_prepared)
@@ -813,6 +864,10 @@ def run_mvp(config_path: str | Path, *, base_dir: str | Path = ".", skip_ablatio
             }
         finally:
             set_purge_train_malicious(primary_purge)
+            del alt_pipe, alt_prepared
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
     else:
         results["ablation_b_purge_train_malicious"] = {
             "skipped": True,
@@ -821,32 +876,13 @@ def run_mvp(config_path: str | Path, *, base_dir: str | Path = ".", skip_ablatio
             "false_fully_unsupervised": None if primary_purge else primary_summary,
         }
     del cert, topology
-    results["latency"] = {
-        **measure_latency(pipe, prepared),
-        "batch_amortized_cert_ms_per_event": 1000.0 * pipe.batch_scoring_seconds / max(pipe.batch_scoring_events, 1),
-        "batch_amortized_spedia_ms_per_event": 1000.0 * spedia_seconds / max(len(spedia_scored), 1),
-    }
-    results["topology_fit"] = {k: v for k, v in prepared.artifacts.items() if k in ("fit_scope", "fit_users", "fit_rows", "fit_split")} | {
-        "owned_hosts": len(prepared.artifacts["owner_pc_map"]),
-        "host_owner_known_rate": float(prepared.ctx["host_owner_known"].mean()),
-    }
+    gc.collect()
+
     results["peak_memory_mb"] = peak_memory_mb()
     results["total_runtime_seconds"] = time.perf_counter() - started
-    results["fusion"] = {**pipe.fusion_report, "comparison_on_val": pipe.fusion.comparison}
-    results["m3_feature_columns"] = pipe.m3_feature_columns()
-    results["fusion_input_columns"] = pipe.fusion_input_columns()
-    results["device"] = str(pipe.models["m3_behavior"].device)
-    results["torch_threads"] = torch.get_num_threads()
-
-    out_dir = base / out_cfg["dir"]
-    out_dir.mkdir(parents=True, exist_ok=True)
-    ckpt_dir = base / out_cfg["checkpoints_dir"]
-    pipe.save(ckpt_dir / "trust_pipeline.pt")
-    # Replay inputs for `scripts/run_mvp_demo.py` (context-injected frames, no model state).
-    prepared.ctx.to_parquet(ckpt_dir / "replay_context.parquet", compression="zstd")
-    spedia_scored.to_parquet(ckpt_dir / "replay_spedia_scored.parquet", compression="zstd")
     (out_dir / "mvp_metrics.json").write_text(json.dumps(to_jsonable(results), ensure_ascii=False, indent=2), encoding="utf-8")
     (out_dir / "mvp_summary.md").write_text(render_summary_md(results), encoding="utf-8")
+    print(f"[run_mvp] Completed in {results['total_runtime_seconds']:.1f}s | peak_memory={results['peak_memory_mb']:.0f} MB | outputs -> {out_dir}", flush=True)
     return results
 
 

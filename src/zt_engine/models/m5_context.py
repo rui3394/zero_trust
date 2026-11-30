@@ -121,6 +121,8 @@ class ContextTrustModel(BaseTrustModel):
         single-request path where sklearn's own call costs tens of milliseconds.
         """
         x = np.asarray(x, dtype=np.float32)  # the tree compares in float32, exactly like sklearn
+        if len(x) > 4096 and self.isolation_forest is not None:
+            return self.isolation_forest.score_samples(x)
         depths = np.zeros(len(x))
         for row in range(len(x)):
             node = self._offsets.copy()

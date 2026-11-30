@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import ctypes
-import ctypes.wintypes
 import sys
 from typing import Any
 
@@ -106,6 +104,9 @@ def compute_industrial_false_block_rates(df_test: Any, predicted_block_mask: np.
 def peak_memory_mb() -> float:
     """Peak working-set size of this process in MB (Windows via PSAPI, POSIX via ru_maxrss)."""
     if sys.platform == "win32":  # pragma: no cover - platform specific
+        import ctypes
+        import ctypes.wintypes
+
         class _Counters(ctypes.Structure):
             _fields_ = [("cb", ctypes.c_ulong), ("PageFaultCount", ctypes.c_ulong)] + [
                 (name, ctypes.c_size_t) for name in ("PeakWorkingSetSize", "WorkingSetSize", "QuotaPeakPagedPoolUsage",
