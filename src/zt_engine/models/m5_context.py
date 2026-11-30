@@ -86,7 +86,8 @@ class ContextTrustModel(BaseTrustModel):
             self.hour_prob[tier], self.median_surprise[tier] = profile(role == tier)
 
         rows = normal if len(normal) <= IF_MAX_SAMPLES else normal.sample(IF_MAX_SAMPLES, random_state=self.seed)
-        self.isolation_forest = IsolationForest(n_estimators=IF_TREES, random_state=self.seed, n_jobs=1).fit(self._matrix(self.columns_of(rows)))
+        if_jobs = -1 if len(rows) > 10_000 else 1
+        self.isolation_forest = IsolationForest(n_estimators=IF_TREES, random_state=self.seed, n_jobs=if_jobs).fit(self._matrix(self.columns_of(rows)))
         self._pack_forest()
         train_scores = self.forest_scores(self._matrix(self.columns_of(rows)))
         self.if_q01 = float(np.quantile(train_scores, 0.01))

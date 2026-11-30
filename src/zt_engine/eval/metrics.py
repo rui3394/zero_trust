@@ -127,6 +127,76 @@ def peak_memory_mb() -> float:
     return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024
 
 
+def compute_pre_exfil_lead_time(df_test: pd.DataFrame, predicted_block_mask: np.ndarray) -> dict[str, Any]:
+    """BTCE-aligned early-warning metrics for malicious insiders in test.
+
+    For each insider with malicious events in `df_test`:
+    * `t_start`: first malicious event timestamp
+    * `t_first_exfil`: first malicious `exfil_channel_flag` / `File_Write` / `removable_exe_write`
+      event timestamp (falls back to `t_end` when a scenario has no explicit write flag)
+    * `t_end`: last malicious event timestamp
+    * `t_first_block`: first `BLOCK` decision on any event inside the insider's malicious/window
+      timeline (strictly >= `t_start` and <= `t_end`)
+    """
+    blocked = np.asarray(predicted_block_mask, dtype=bool)
+    mal = df_test["eval_is_malicious_event"].to_numpy(dtype=bool)
+    win = df_test["eval_is_insider_window"].to_numpy(dtype=bool) if "eval_is_insider_window" in df_test else mal
+    scen_arr = df_test["eval_scenario_id"].to_numpy(dtype=int)
+    users = df_test["subject_id"].astype(str).to_numpy()
+    ts_sec = df_test["timestamp"].to_numpy(dtype="datetime64[ns]").astype(np.int64) * 1e-9
+    exfil = (
+        df_test["exfil_channel_flag"].fillna(False).to_numpy(dtype=bool)
+        if "exfil_channel_flag" in df_test
+        else np.zeros(len(df_test), dtype=bool)
+    )
+    if "removable_exe_write" in df_test:
+        exfil = exfil | df_test["removable_exe_write"].fillna(False).to_numpy(dtype=bool)
+    if "action_canonical" in df_test:
+        exfil = exfil | (df_test["action_canonical"].astype(str).to_numpy() == "File_Write")
+
+    def summarize(target_scenarios: tuple[int, ...]) -> dict[str, Any]:
+        mask_s = mal & np.isin(scen_arr, target_scenarios)
+        insiders = sorted(set(users[mask_s]))
+        detected = 0
+        pre_exfil = 0
+        before_end = 0
+        lead_hours: list[float] = []
+        mttd_minutes: list[float] = []
+        for uid in insiders:
+            u_mal = mask_s & (users == uid)
+            t_start = float(ts_sec[u_mal].min())
+            t_end = float(ts_sec[u_mal].max())
+            u_exfil = u_mal & exfil
+            t_first_exfil = float(ts_sec[u_exfil].min()) if u_exfil.any() else t_end
+            u_blk = (users == uid) & (mal | win) & blocked & (ts_sec >= t_start) & (ts_sec <= t_end)
+            if not u_blk.any():
+                continue
+            detected += 1
+            t_blk = float(ts_sec[u_blk].min())
+            if t_blk <= t_first_exfil:
+                pre_exfil += 1
+            if t_blk < t_end:
+                before_end += 1
+            lead_hours.append((t_end - t_blk) / 3600.0)
+            mttd_minutes.append((t_blk - t_start) / 60.0)
+        n = len(insiders)
+        return {
+            "insiders_in_test": n,
+            "insiders_detected": detected,
+            "user_detection_rate": float(detected / n) if n else None,
+            "pre_exfil_detected": pre_exfil,
+            "pre_exfil_rate": float(pre_exfil / n) if n else None,
+            "before_campaign_end_detected": before_end,
+            "median_lead_time_before_end_hours": float(np.median(lead_hours)) if lead_hours else None,
+            "median_mttd_minutes": float(np.median(mttd_minutes)) if mttd_minutes else None,
+        }
+
+    return {
+        "overall": summarize((1, 2, 3, 4)),
+        "by_scenario": {f"scenario_{s}": summarize((s,)) for s in (1, 2, 3, 4)},
+    }
+
+
 def to_jsonable(value: Any) -> Any:
     """Recursively convert numpy / pandas scalars and `nan` into JSON-safe Python values."""
     if isinstance(value, dict):

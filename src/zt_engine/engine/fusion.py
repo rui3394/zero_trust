@@ -118,6 +118,7 @@ class TailRiskFusion:
         *,
         names: tuple[str, ...] = MODEL_ORDER,
         tail_mass: float = 0.01,
+        salience_beta: float = 0.5,
         weights: Mapping[str, float] | None = None,
         modes: tuple[str, ...] = FUSION_MODES,
         fixed_mode: str | None = None,
@@ -125,6 +126,7 @@ class TailRiskFusion:
     ) -> None:
         self.names = tuple(names)
         self.tail_mass = float(tail_mass)
+        self.salience_beta = float(salience_beta)
         self.weights = {**DEFAULT_WEIGHTS, **(weights or {})}
         self.modes = tuple(modes)
         self.fixed_mode = fixed_mode
@@ -194,6 +196,7 @@ class TailRiskFusion:
         return TailRiskFusion(
             names=tuple(self.names[i] for i in keep),
             tail_mass=self.tail_mass,
+            salience_beta=self.salience_beta,
             weights=self.weights,
             modes=(self.mode,),
             fixed_mode=self.mode,
@@ -226,11 +229,14 @@ class TailRiskFusion:
         tie = TIE_BREAK * (1.0 - trust.mean(axis=1))
         if mode == "noisy_or":
             # Confidence-weighted geometric mean of benign survival probabilities (log-space
-            # Noisy-OR): strictly unsupervised (benign val CDFs only), honours Subjective Logic
-            # epistemic confidence `C_m` so idle models do not dilute active alarms, and prevents
-            # a single extreme survival probability from being averaged away.
+            # Noisy-OR) with symmetric unsupervised extreme-tail salience (`salience_beta`):
+            # strictly unsupervised (benign val CDFs only), honours Subjective Logic epistemic
+            # confidence `C_m`, and gently prevents a single channel deep in the `< tail_mass`
+            # extreme tail from being averaged away by four routine channels.
             w = np.array([self.weights[name] for name in self.names], dtype=np.float64)
-            wc = w[None, :] * np.asarray(confidence, dtype=np.float64)
+            beta = float(getattr(self, "salience_beta", 0.0))
+            salience = (1.0 + beta * np.clip(1.0 - p / self.tail_mass, 0.0, 1.0)) if beta > 0.0 else 1.0
+            wc = w[None, :] * np.asarray(confidence, dtype=np.float64) * salience
             denom = np.maximum(wc.sum(axis=1), 1e-12)
             return np.exp((wc * np.log(np.clip(p, PROBABILITY_FLOOR, 1.0))).sum(axis=1) / denom) - tie
         if mode == "mean_tail":

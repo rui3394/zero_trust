@@ -54,6 +54,15 @@ fusion:
   # Default `noisy_or` = confidence-weighted geometric survival over benign val CDFs (unsupervised).
   mode: "noisy_or"
   tail_mass: 0.01
+  salience_beta: 0.5
+
+session_risk:
+  # U2 (BTCE-inspired): strictly causal alarm-gated log-hazard session risk accumulator.
+  enabled: true
+  half_life_sec: 900.0
+  carry_weight: 0.20
+  reset_gap_sec: 14400.0
+  mild_fpr: 0.003
 
 training:
   # false = fully unsupervised default (no 2010 attack labels read by any fitter)

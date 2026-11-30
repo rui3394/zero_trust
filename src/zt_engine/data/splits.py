@@ -16,6 +16,8 @@ LOGOFF_ACTIONS = frozenset({"Logoff"})
 OFF_HOURS_START = 18
 OFF_HOURS_END = 8
 CROSS_HOST_WINDOW = pd.Timedelta(hours=24)
+USB_WINDOW_24H = pd.Timedelta(hours=24)
+USB_WINDOW_7D = pd.Timedelta(days=7)
 
 # Causal host-relationship refresh (past events only; the train-fitted owner table is unchanged).
 HOST_TRAILING_WINDOW = 400  # host events looked back on for "who dominates this host now"
@@ -41,6 +43,8 @@ EXTRA_CONTEXT_FIELDS: tuple[str, ...] = (
     "ldap_absent_streak",
     "host_class",  # see HOST_CLASS_NAMES
     "host_user_cum_share",
+    "recent_usb_count_24h",
+    "recent_usb_count_7d",
 )
 
 # Everything the context stage writes (replaces the ETL placeholder `is_own_host`).
@@ -247,6 +251,40 @@ def _causal_recent_cross_host_count(df: pd.DataFrame, cross_logon: np.ndarray) -
     return out
 
 
+def _causal_usb_trailing_counts(df: pd.DataFrame) -> tuple[np.ndarray, np.ndarray]:
+    """Per-user count of `usb_mounted` events in trailing `[t - 24h, t]` and `[t - 7d, t]` (causal).
+
+    Counts include the current event if it is a mount, and strictly exclude any event after `t`.
+    """
+    n = len(df)
+    c24 = np.zeros(n, dtype=np.int32)
+    c7d = np.zeros(n, dtype=np.int32)
+    if n == 0 or "usb_mounted" not in df.columns:
+        return c24, c7d
+    usb = df["usb_mounted"].fillna(False).to_numpy(dtype=bool)
+    if not usb.any():
+        return c24, c7d
+    ts = df["timestamp"].to_numpy(dtype="datetime64[ns]").astype(np.int64)
+    user = df["subject_id"].astype(str).to_numpy()
+    order = np.lexsort((ts, user))
+    u_sorted = user[order]
+    starts = np.flatnonzero(np.r_[True, u_sorted[1:] != u_sorted[:-1]])
+    bounds = np.r_[starts, len(order)]
+    w24 = USB_WINDOW_24H.value
+    w7d = USB_WINDOW_7D.value
+    for a, b in zip(bounds, bounds[1:]):
+        idx = order[a:b]
+        usb_ts = ts[idx][usb[idx]]
+        if len(usb_ts) == 0:
+            continue
+        cur_ts = ts[idx]
+        # Strictly causal half-open window `(cur_ts - window, cur_ts]` (exact 24h / 7d span).
+        hi = np.searchsorted(usb_ts, cur_ts, side="right")
+        c24[idx] = hi - np.searchsorted(usb_ts, cur_ts - w24, side="right")
+        c7d[idx] = hi - np.searchsorted(usb_ts, cur_ts - w7d, side="right")
+    return c24, c7d
+
+
 def _time_context(df: pd.DataFrame) -> pd.DataFrame:
     ts = df["timestamp"]
     hour = ts.dt.hour.to_numpy()
@@ -374,6 +412,7 @@ def _finalize_context(df: pd.DataFrame) -> pd.DataFrame:
     host_class, rel = _host_classes(df, df.attrs.get("_owner_map", {}))
     subject = df["subject_id"].astype(str)
     own = rel["own"]
+    usb_24h, usb_7d = _causal_usb_trailing_counts(df)
     ctx = pd.DataFrame(
         {
             "host_owner_known": host_class != HOST_CLASS_UNKNOWN,
@@ -383,6 +422,8 @@ def _finalize_context(df: pd.DataFrame) -> pd.DataFrame:
             "host_user_cum_share": rel["cum_share"].astype("float32"),
             "session_user_mismatch": _causal_session_mismatch(df),
             "ldap_absent_streak": _causal_ldap_absent_streak(df),
+            "recent_usb_count_24h": usb_24h,
+            "recent_usb_count_7d": usb_7d,
         },
         index=df.index,
     )

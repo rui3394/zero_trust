@@ -19,6 +19,7 @@ import torch.nn.functional as F
 from zt_engine.engine.fusion import FusedTrustResult
 from zt_engine.engine.gates import hard_gate_for_row
 from zt_engine.engine.policy_sazt import SAZTPolicyEngine
+from zt_engine.engine.session_risk import timestamp_to_seconds
 from zt_engine.models.features import ROLE_INDEX
 from zt_engine.models.m3_behavior import DEVIATION_WEIGHT, HEAD_WEIGHTS, UNSEEN_ACTION_CONFIDENCE
 
@@ -85,6 +86,7 @@ class OnlineScorer:
         self.m3 = pipeline.models["m3_behavior"]
         self.policy: SAZTPolicyEngine = pipeline.policy
         self.states: dict[str, _SubjectState] = {}
+        self._session_state: dict[tuple[str, str], Any] = {}
         self.calls = 0
 
         # Precompute immutable eval-time M3 constants once to keep the per-request hot path minimal.
@@ -108,6 +110,7 @@ class OnlineScorer:
 
     def reset(self) -> None:
         self.states.clear()
+        self._session_state.clear()
         self.calls = 0
 
     # ------------------------------------------------------------------ M3 incremental state
@@ -245,10 +248,27 @@ class OnlineScorer:
         gates = {
             "m1_identity": bool(scores["m1_identity"].hard_gate[0]),
             "m2_device": bool(scores["m2_device"].hard_gate[0]),
+            "m2_usb_surge": bool(scores["m2_device"].extras.get("extreme_usb_surge", np.array([False]))[0]),
             "m4_permission": bool(scores["m4_permission"].hard_gate[0]),
         }
         reason = hard_gate_for_row(event, gates, enabled=self.pipe.enabled_gates)
-        fused = 0.0 if reason else float(self.pipe.fusion.fuse(trust, confidence)[0])
+        ungated = float(self.pipe.fusion.fuse(trust, confidence)[0])
+        session_acc = getattr(self.pipe, "session_risk", None)
+        if session_acc is not None and session_acc.enabled and session_acc.is_fitted:
+            ts_val = event.get("timestamp", 0.0)
+            session_trust = session_acc.step_scalar(
+                self._session_state,
+                str(event.get("subject_id", "")),
+                str(event.get("host_id", "")),
+                timestamp_to_seconds(ts_val),
+                str(event.get("action_canonical", "")),
+                ungated,
+                bool(reason),
+                learn=learn,
+            )
+        else:
+            session_trust = ungated
+        fused = 0.0 if reason else session_trust
 
         result = FusedTrustResult(
             fused, 0.0, bool(reason), reason or None,

@@ -25,13 +25,15 @@ from zt_engine.data.splits import (
     select_unseen_users,
 )
 from zt_engine.engine.fusion import MODEL_ORDER, TailRiskFusion, fuse_frame_scores
-from zt_engine.engine.gates import ALL_HARD_GATES, GATE_CRITICAL_DEVICE, GATE_DESCRIPTIONS, NO_GATE, compute_hard_gates
+from zt_engine.engine.gates import ALL_HARD_GATES, GATE_CRITICAL_DEVICE, GATE_DESCRIPTIONS, GATE_EXTREME_USB_SURGE, NO_GATE, compute_hard_gates
 from zt_engine.engine.mock_pep import DecisionAction
 from zt_engine.engine.policy_sazt import SAZTPolicyEngine
+from zt_engine.engine.session_risk import SessionRiskAccumulator
 from zt_engine.eval.metrics import (
     calibrate_threshold,
     compute_industrial_false_block_rates,
     compute_low_fpr_metrics,
+    compute_pre_exfil_lead_time,
     operating_point_metrics,
     peak_memory_mb,
     to_jsonable,
@@ -153,8 +155,17 @@ class TrustPipeline:
         fusion_cfg = config.get("fusion", {})
         self.fusion = TailRiskFusion(
             tail_mass=float(fusion_cfg.get("tail_mass", 0.01)),
+            salience_beta=float(fusion_cfg.get("salience_beta", 0.5)),
             fixed_mode=fusion_cfg.get("mode"),
             seed=self.seed,
+        )
+        sess_cfg = config.get("session_risk", {})
+        self.session_risk = SessionRiskAccumulator(
+            enabled=bool(sess_cfg.get("enabled", True)),
+            half_life_sec=float(sess_cfg.get("half_life_sec", 1800.0)),
+            carry_weight=float(sess_cfg.get("carry_weight", 0.50)),
+            reset_gap_sec=float(sess_cfg.get("reset_gap_sec", 14400.0)),
+            mild_fpr=float(sess_cfg.get("mild_fpr", 0.05)),
         )
         self._ctx_scored: pd.DataFrame | None = None
         self._ctx_frame: pd.DataFrame | None = None  # the scored stream (independent of M3.fit)
@@ -215,19 +226,31 @@ class TrustPipeline:
         # the product law and the non-negative log-odds law (never more than one weight per model).
         self.fusion = TailRiskFusion(
             tail_mass=self.fusion.tail_mass,
+            salience_beta=self.fusion.salience_beta,
             fixed_mode=self.fusion.fixed_mode,
             seed=self.seed,
         ).fit(
             self._model_matrix(val, TRUST_COLUMNS), self._model_matrix(val, CONF_COLUMNS), benign,
             val["eval_is_malicious_event"].to_numpy(dtype=bool),  # same positives as the evaluation
         )
-        # The stream was scored before the fusion law existed: re-fuse it with the calibrated law.
+        # U2: calibrate mild excess threshold strictly on benign validation ungated risks (unsupervised).
+        ungated_val = self._fuse_law(self._model_matrix(val, TRUST_COLUMNS), self._model_matrix(val, CONF_COLUMNS))
+        self.session_risk.fit((1.0 - ungated_val)[benign])
+        # The stream was scored before the fusion & session laws existed: re-fuse it causally.
         if self._ctx_scored is not None:
             self._ctx_scored = self._refuse(self._ctx_scored)
-        self.fusion_report = {"mode": self.fusion.mode, "tail_mass": self.fusion.tail_mass,
-                              "val_recall_at_fpr_1pct": self.fusion.comparison.get(self.fusion.mode, {}).get("recall_at_fpr_0.01")}
-        gates = compute_hard_gates(val, self._frame_scores(val), enabled=self.enabled_gates)
-        risk = 1.0 - self._fuse_trust(val, gates.mask)
+            val_post = self._ctx_scored.loc[val_scored.index]
+            risk = val_post["risk"].to_numpy(dtype=np.float64)
+        else:
+            val_post = self._refuse(val.copy())
+            risk = val_post["risk"].to_numpy(dtype=np.float64)
+        self.fusion_report = {
+            "mode": self.fusion.mode,
+            "tail_mass": self.fusion.tail_mass,
+            "val_recall_at_fpr_1pct": self.fusion.comparison.get(self.fusion.mode, {}).get("recall_at_fpr_0.01"),
+            "session_risk_enabled": self.session_risk.enabled,
+            "session_risk_tau_mild": self.session_risk.tau_mild,
+        }
         benign_risk = risk[benign]
         self.thresholds = {
             "block": calibrate_threshold(benign_risk, target_fpr),
@@ -249,7 +272,11 @@ class TrustPipeline:
 
         out = {}
         for name, col in zip(MODEL_ORDER, TRUST_COLUMNS):
-            extras = {"nll_ratio": scored["m3_nll_ratio"].to_numpy()} if name == "m3_behavior" else {}
+            extras: dict[str, Any] = {}
+            if name == "m3_behavior":
+                extras["nll_ratio"] = scored["m3_nll_ratio"].to_numpy()
+            elif name == "m2_device" and "gate_m2_usb_surge" in scored:
+                extras["extreme_usb_surge"] = scored["gate_m2_usb_surge"].to_numpy(dtype=bool)
             out[name] = FrameScores(
                 trust=scored[col].to_numpy(),
                 confidence=scored[f"conf_{col[6:]}"].to_numpy(),
@@ -283,22 +310,26 @@ class TrustPipeline:
             scored[f"gate_{short}"] = scores.hard_gate
             if name == "m3_behavior":
                 scored["m3_nll_ratio"] = scores.extras["nll_ratio"]
+            elif name == "m2_device" and "extreme_usb_surge" in scores.extras:
+                scored["gate_m2_usb_surge"] = scores.extras["extreme_usb_surge"]
         return self._refuse(scored, frame_scores)
 
     def _refuse(self, scored: pd.DataFrame, frame_scores: dict[str, Any] | None = None) -> pd.DataFrame:
-        """(Re)apply hard gates + fusion on a frame that already carries the per-model columns."""
+        """(Re)apply hard gates + fusion + causal U2 session risk on a scored frame."""
         frame_scores = frame_scores if frame_scores is not None else self._frame_scores(scored)
         gates = compute_hard_gates(scored, frame_scores, enabled=self.enabled_gates)
         ungated = self._fuse_law(self._model_matrix(scored, TRUST_COLUMNS), self._model_matrix(scored, CONF_COLUMNS))
+        session_trust = self.session_risk.apply_frame(scored, ungated, gates.mask)
         scored["hard_gated"] = gates.mask
         scored["gate_reason"] = gates.reason
         scored["uncertainty"] = fuse_frame_scores(frame_scores)["uncertainty"]
-        scored["trust_fused"] = np.where(gates.mask, 0.0, ungated)
-        scored["risk"] = 1.0 - scored["trust_fused"]
         scored["trust_ungated"] = ungated
+        scored["trust_session"] = session_trust
+        scored["trust_fused"] = np.where(gates.mask, 0.0, session_trust)
+        scored["risk"] = 1.0 - scored["trust_fused"]
         # Ranking score for low-FPR curves: gated events sort first, ordered by their pre-gate
-        # evidence, so a hard gate never creates a block of tied maximum scores.
-        scored["risk_rank"] = np.where(gates.mask, 1.0 + (1.0 - ungated), 1.0 - ungated)
+        # session-accumulated evidence, so a hard gate never creates a block of tied max scores.
+        scored["risk_rank"] = np.where(gates.mask, 1.0 + (1.0 - session_trust), 1.0 - session_trust)
         return scored
 
     @staticmethod
@@ -456,6 +487,7 @@ def evaluate_cert(pipe: TrustPipeline, prepared: PreparedData) -> dict[str, Any]
     test_scored = pipe.score(splits.test, reuse_ctx=True)
     result["test_false_block_rates"] = compute_industrial_false_block_rates(test_scored, test_scored["decision"].isin(BLOCKING).to_numpy())
     result["per_scenario"] = per_scenario_recall(test_scored)
+    result["pre_exfiltration_lead_time"] = compute_pre_exfil_lead_time(test_scored, test_scored["decision"].isin(BLOCKING).to_numpy())
     gate_counts = test_scored.loc[test_scored["hard_gated"], "gate_reason"].value_counts()
     result["test_gate_fires"] = {str(k): int(v) for k, v in gate_counts.items()}
     result["test_decisions"] = dict(pd.Series(decision_values(test_scored["decision"].to_numpy())).value_counts().items())
@@ -477,6 +509,16 @@ def evaluate_cert(pipe: TrustPipeline, prepared: PreparedData) -> dict[str, Any]
     }
     result["ablation_a_cert_test_modules"] = module_ablation(test_scored)
     result["ablation_a_decoy_hit_subset"] = decoy_subset_ablation(test_scored)
+    y_test = test_scored["eval_is_malicious_event"].to_numpy(dtype=bool)
+    result["ablation_u2_session_risk"] = {
+        "enabled": pipe.session_risk.enabled,
+        "half_life_sec": pipe.session_risk.half_life_sec,
+        "carry_weight": pipe.session_risk.carry_weight,
+        "tau_mild": pipe.session_risk.tau_mild,
+        "Fusion_noGate": _compact(compute_low_fpr_metrics(y_test, 1.0 - test_scored["trust_ungated"].to_numpy())),
+        "Fusion_SessionAcc": _compact(compute_low_fpr_metrics(y_test, 1.0 - test_scored["trust_session"].to_numpy())),
+        "Full_System": _compact(compute_low_fpr_metrics(y_test, test_scored["risk_rank"].to_numpy())),
+    }
     result["fit_seconds"] = pipe.fit_seconds
     result["m3_train_log"] = pipe.models["m3_behavior"].train_log
     return result
@@ -521,7 +563,7 @@ def spedia_without_m2(scored: pd.DataFrame, enabled_gates: tuple[str, ...], fusi
     frame_scores = TrustPipeline._frame_scores(scored)
     frame_scores.pop("m2_device")
     gated = compute_hard_gates(
-        scored, frame_scores, enabled=tuple(g for g in enabled_gates if g != GATE_CRITICAL_DEVICE)
+        scored, frame_scores, enabled=tuple(g for g in enabled_gates if g not in (GATE_CRITICAL_DEVICE, GATE_EXTREME_USB_SURGE))
     ).mask
     names = [name for name in MODEL_ORDER if name != "m2_device"]
     trust = TrustPipeline._model_matrix(scored, tuple(f"trust_{n.split('_')[0]}" for n in names))
@@ -900,7 +942,7 @@ def load_topology_source(full_parquet: str | Path) -> pd.DataFrame:
     columns = [
         "timestamp", "subject_id", "host_id", "action_canonical", "subject_role_tier",
         "subject_domain", "subject_supervisor_id", "subject_ldap_active", "event_seq", "cross_domain_flag",
-        "eval_is_malicious_event", "eval_is_insider_window",
+        "usb_mounted", "eval_is_malicious_event", "eval_is_insider_window",
     ]
     table = pq.read_table(full_parquet, columns=[c for c in columns if c in pq.read_schema(full_parquet).names])
     return _decode(table.to_pandas(), CERT_KEY, load_vocab(Path(full_parquet).with_name("vocab_and_maps.json")))
@@ -974,9 +1016,33 @@ def render_summary_md(results: dict[str, Any]) -> str:
         lines.append(
             f"| S{scenario} | {s['malicious_events_in_test']} | {s['blocked_events']} | {_pct(s['event_recall'])} | {s['insiders_in_test']} | {_pct(s['user_recall'])} |"
         )
+    if "pre_exfiltration_lead_time" in results:
+        lead = results["pre_exfiltration_lead_time"]
+        lines += [
+            "",
+            "## Pre-Exfiltration Lead Time (BTCE-aligned, test insiders)",
+            "",
+            "| Scope | Insiders | Detected | Pre-Exfil Rate | Median Lead Before End (h) | Median MTTD (min) |",
+            "| --- | --- | --- | --- | --- | --- |",
+        ]
+        for label, row in [("Overall", lead["overall"]), *((f"S{s}", lead["by_scenario"][f"scenario_{s}"]) for s in (1, 2, 3, 4))]:
+            lh = "n/a" if row["median_lead_time_before_end_hours"] is None else f"{row['median_lead_time_before_end_hours']:.2f}"
+            mttd = "n/a" if row["median_mttd_minutes"] is None else f"{row['median_mttd_minutes']:.1f}"
+            lines.append(
+                f"| {label} | {row['insiders_in_test']} | {row['insiders_detected']} | {_pct(row['pre_exfil_rate'])} | {lh} | {mttd} |"
+            )
+    u2_abl = results.get("ablation_u2_session_risk", {})
     lines += [
         "",
         *_ablation_table("Ablation A: CERT test, per module", results["ablation_a_cert_test_modules"]),
+        *(
+            _ablation_table(
+                "Ablation U2: Decaying Session Risk Accumulator (CERT test)",
+                {k: v for k, v in u2_abl.items() if isinstance(v, dict)},
+                f"enabled={u2_abl.get('enabled')}, half_life={u2_abl.get('half_life_sec')}s, carry={u2_abl.get('carry_weight')}",
+            )
+            if u2_abl else []
+        ),
         *_ablation_table(
             "Ablation A: decoy-hit subset only (pure model scores, no policy)",
             {k: v for k, v in results["ablation_a_decoy_hit_subset"].items() if isinstance(v, dict)},

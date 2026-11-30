@@ -18,6 +18,7 @@ dataset whose action vocabulary was never seen during training.
 
 from __future__ import annotations
 
+import time
 from collections import deque
 from dataclasses import dataclass
 from typing import Any, Mapping
@@ -47,7 +48,8 @@ DEV_REF_PERCENTILE = 95.0
 UNSEEN_ACTION_CONFIDENCE = 0.7  # the action head is skipped, so the confidence follows
 DEFAULT_EXPLICIT_WINDOW = 50
 DEFAULT_IMPLICIT_WINDOW = 200
-BATCH_ROWS = 6_000  # cap on B * L per batch (memory of the gathered trailing windows)
+BATCH_ROWS = 6_000  # CPU cap on B * L per batch (memory of gathered trailing windows)
+BATCH_ROWS_CUDA = 32_000  # GPU T4 (15 GB VRAM) cap for ~3x faster full-scale batch scoring
 CROP_LENGTH = 96
 LOW_LIKELIHOOD_RATIO = 2.0
 
@@ -335,11 +337,11 @@ class BehaviorTrustModel(BaseTrustModel):
         return [feats["order"][a:b] for a, b in zip(feats["starts"], feats["starts"][1:])]
 
     @staticmethod
-    def _batches(groups: list[np.ndarray]) -> list[list[int]]:
+    def _batches(groups: list[np.ndarray], *, batch_rows: int = BATCH_ROWS) -> list[list[int]]:
         """Subjects batched so that B * L * L stays bounded (subjects of similar length together)."""
         batches: list[list[int]] = []
         for g in sorted(range(len(groups)), key=lambda i: len(groups[i])):
-            if batches and (len(batches[-1]) + 1) * len(groups[g]) <= BATCH_ROWS:
+            if batches and (len(batches[-1]) + 1) * len(groups[g]) <= batch_rows:
                 batches[-1].append(g)
             else:
                 batches.append([g])
@@ -423,6 +425,7 @@ class BehaviorTrustModel(BaseTrustModel):
         self.train_log = []
         best_val = float("inf")
         best_state: dict[str, torch.Tensor] | None = None
+        fit_started = time.perf_counter()
         for epoch in range(epochs):
             self.net.train()
             self.net.tau = max(0.4, 1.0 - 0.1 * epoch)
@@ -473,6 +476,16 @@ class BehaviorTrustModel(BaseTrustModel):
                     best_val = val_nll
                     best_state = {k: v.detach().cpu().clone() for k, v in self.net.state_dict().items()}
             self.train_log.append(entry)
+            if epochs >= 3 and len(df) >= 50_000:
+                elapsed = time.perf_counter() - fit_started
+                eta = elapsed * (epochs - epoch - 1) / (epoch + 1)
+                loss_sum = sum(totals[name] / steps for name in HEADS)
+                hold_str = f"{entry['train_holdout_nll']:.3f}" if "train_holdout_nll" in entry else "n/a"
+                print(
+                    f"  [M3 train] epoch {epoch + 1:2d}/{epochs} | nll={loss_sum:.3f} | holdout={hold_str} | "
+                    f"tau={self.net.tau:.2f} | elapsed={elapsed:.1f}s | ETA={eta:.1f}s",
+                    flush=True,
+                )
 
         if best_state is not None:
             self.net.load_state_dict({k: v.to(self.device) for k, v in best_state.items()})
@@ -490,8 +503,13 @@ class BehaviorTrustModel(BaseTrustModel):
         groups = self._groups(feats)
         prototypes = F.normalize(self.net.prototypes, dim=-1)
         self.net.eval()
+        row_cap = BATCH_ROWS_CUDA if self.device.type == "cuda" else BATCH_ROWS
+        batches = self._batches(groups, batch_rows=row_cap)
+        log_progress = n >= 200_000
+        score_started = time.perf_counter()
+        scored_rows, next_pct = 0, 20
         with torch.inference_mode():
-            for batch_ids in self._batches(groups):
+            for batch_ids in batches:
                 members = [groups[g] for g in batch_ids]
                 batch = self._pad_batch(feats, members)
                 _, states, heads = self._forward(batch)
@@ -503,6 +521,14 @@ class BehaviorTrustModel(BaseTrustModel):
                         nll[idx, h] = values[row, :m].float().cpu().numpy()
                     dev[idx] = deviation[row, :m].float().cpu().numpy()
                     depth[idx] = np.arange(m)
+                    scored_rows += m
+                if log_progress and (scored_rows * 100 // n) >= next_pct:
+                    pct = min(100, scored_rows * 100 // n)
+                    print(
+                        f"  [M3 score] {pct:3d}% ({scored_rows:,} / {n:,} rows) | elapsed={time.perf_counter() - score_started:.1f}s",
+                        flush=True,
+                    )
+                    next_pct = (pct // 20 + 1) * 20
         return {"nll": nll, "dev": dev, "depth": depth, "unseen": feats["unseen_action"], "roles": feats["role"]}
 
     def _fit_references(self, feats: dict[str, np.ndarray], loss_mask: np.ndarray) -> None:

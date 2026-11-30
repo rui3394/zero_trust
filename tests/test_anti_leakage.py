@@ -1097,3 +1097,121 @@ def test_low_fpr_metrics_are_exact_on_known_answers() -> None:
     assert rates["benign_itadmin_cross_host_logon"] == {"events": 2, "blocked": 1, "false_block_rate": 0.5}
     assert rates["benign_decoy_file_hit"] == {"events": 2, "blocked": 1, "false_block_rate": 0.5}  # the attacker's hit is not "benign"
     assert rates["benign_overall"] == {"events": 4, "blocked": 2, "false_block_rate": 0.5}
+
+
+def test_m2_usb_burst_baseline_is_causal_and_catches_surge() -> None:
+    """Trailing 7d/24h USB counts never peek at future events, and M2 flags a habitual user's rate surge."""
+    from zt_engine.data.splits import _causal_usb_trailing_counts
+    from zt_engine.models.m2_device import DeviceTrustModel
+
+    # 30 routine training days for U1: exactly 1 USB mount/day -> 7-day rolling count stabilizes at 7 (max 7).
+    train_ts = pd.date_range("2010-01-01 10:00", periods=30, freq="24h")
+    train = pd.DataFrame(
+        {
+            "timestamp": train_ts,
+            "subject_id": ["U1"] * 30,
+            "subject_role_tier": ["Engineer"] * 30,
+            "action_canonical": ["Device_Event"] * 30,
+            "usb_mounted": [True] * 30,
+            "device_alert_level": [0.0] * 30,
+            "host_class": [1] * 30,
+            "is_off_hours": [False] * 30,
+            "removable_exe_write": [False] * 30,
+        }
+    )
+    c24, c7 = _causal_usb_trailing_counts(train)
+    assert c7[0] == 1 and c7[6] == 7 and c7[29] == 7
+    # Causality check: adding a massive future surge at index 20..29 must not alter counts at index < 20.
+    train_mut = train.copy()
+    train_mut.loc[20:, "timestamp"] = pd.Timestamp("2010-01-21 10:00") + pd.to_timedelta(np.arange(10) * 5, unit="min")
+    c24_m, c7_m = _causal_usb_trailing_counts(train_mut)
+    assert np.array_equal(c7[:20], c7_m[:20]) and np.array_equal(c24[:20], c24_m[:20])
+
+    train["recent_usb_count_24h"], train["recent_usb_count_7d"] = c24, c7
+    m2 = DeviceTrustModel().fit(train)
+    # Probe: row 0 = routine rate (c7=6, c24=1), row 1 = daytime own-host surge (c7=14, c24=6), row 2 = paired disconnect.
+    probe = pd.DataFrame(
+        {
+            "subject_id": ["U1", "U1", "U1"],
+            "subject_role_tier": ["Engineer"] * 3,
+            "action_canonical": ["Device_Event"] * 3,
+            "usb_mounted": [True, True, False],
+            "device_alert_level": [0.0] * 3,
+            "host_class": [1, 1, 1],
+            "is_off_hours": [False] * 3,
+            "removable_exe_write": [False] * 3,
+            "recent_usb_count_24h": [1.0, 6.0, 6.0],
+            "recent_usb_count_7d": [6.0, 14.0, 14.0],
+        }
+    )
+    scores = m2.score_frame(probe)
+    assert scores.trust[0] == pytest.approx(0.95) and scores.confidence[0] <= 0.50
+    assert scores.trust[1] < 0.20 and scores.confidence[1] >= 0.85
+    assert scores.trust[2] == pytest.approx(scores.trust[1])  # paired disconnect also scored
+    assert "m2_usb_rate_surge_vs_user_baseline" in scores.reasons[1]
+
+
+def test_session_risk_accumulator_is_causal_and_matches_online() -> None:
+    """U2 session accumulator is strictly causal, resets on Logoff, and matches online scalar step."""
+    from zt_engine.engine.session_risk import SessionRiskAccumulator, timestamp_to_seconds
+
+    acc = SessionRiskAccumulator(enabled=True, half_life_sec=1800.0, carry_weight=0.5, reset_gap_sec=14400.0, mild_fpr=0.05)
+    acc.fit(np.linspace(0.0, 0.90, 1000))  # tau_mild ~= 0.855
+    ts = [pd.Timestamp("2011-03-04 00:10:00") + pd.Timedelta(minutes=m) for m in (0, 5, 10, 15, 20, 25)]
+    df = pd.DataFrame(
+        {
+            "timestamp": ts,
+            "subject_id": ["U1"] * 6,
+            "host_id": ["PC-1"] * 6,
+            "action_canonical": ["Logon", "Device_Event", "File_Read", "Logoff", "Logon", "File_Read"],
+        }
+    )
+    ungated = np.array([0.20, 0.02, 0.12, 0.25, 0.25, 0.25])  # risk = [0.80, 0.98, 0.88, 0.75, 0.75, 0.75]
+    gated = np.array([False, False, False, False, False, False])
+    batch_out = acc.apply_frame(df, ungated, gated)
+
+    # Row 2 (File_Read after high-risk Device_Event) must have lower trust than raw ungated[2].
+    assert batch_out[2] < ungated[2]
+    # Row 4 (after Logoff at row 3) must be cleanly reset -> equals raw ungated[4].
+    assert batch_out[4] == pytest.approx(ungated[4], abs=1e-12)
+
+    # Causality: changing row 5 cannot affect rows 0..4.
+    ungated_mut = ungated.copy()
+    ungated_mut[5] = 0.0
+    assert np.allclose(batch_out[:5], acc.apply_frame(df, ungated_mut, gated)[:5], atol=1e-12)
+
+    # Exact online equivalence + learn=False zero mutation.
+    state: dict = {}
+    for i, row in df.iterrows():
+        probe = acc.step_scalar(state, row["subject_id"], row["host_id"], timestamp_to_seconds(row["timestamp"]),
+                                row["action_canonical"], float(ungated[i]), bool(gated[i]), learn=False)
+        live = acc.step_scalar(state, row["subject_id"], row["host_id"], timestamp_to_seconds(row["timestamp"]),
+                               row["action_canonical"], float(ungated[i]), bool(gated[i]), learn=True)
+        assert probe == pytest.approx(live, abs=1e-12)
+        assert live == pytest.approx(batch_out[i], abs=1e-12)
+
+
+def test_pre_exfil_lead_time_metric_is_exact() -> None:
+    from zt_engine.eval.metrics import compute_pre_exfil_lead_time
+
+    df = pd.DataFrame(
+        {
+            "timestamp": [
+                pd.Timestamp("2011-02-01 00:00:00"),
+                pd.Timestamp("2011-02-01 00:30:00"),
+                pd.Timestamp("2011-02-01 02:00:00"),
+            ],
+            "subject_id": ["U1", "U1", "U1"],
+            "action_canonical": ["Device_Event", "File_Write", "File_Write"],
+            "exfil_channel_flag": [False, True, True],
+            "eval_is_malicious_event": [True, True, True],
+            "eval_is_insider_window": [True, True, True],
+            "eval_scenario_id": [1, 1, 1],
+        }
+    )
+    # Blocked right at t=00:00 (30 min before first File_Write exfil, 2h before campaign end).
+    out = compute_pre_exfil_lead_time(df, np.array([True, False, False]))
+    assert out["overall"]["insiders_detected"] == 1
+    assert out["overall"]["pre_exfil_rate"] == pytest.approx(1.0)
+    assert out["overall"]["median_lead_time_before_end_hours"] == pytest.approx(2.0)
+    assert out["overall"]["median_mttd_minutes"] == pytest.approx(0.0)

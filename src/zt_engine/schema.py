@@ -130,6 +130,8 @@ SUPPORT_MODEL_INPUT_COLUMNS: tuple[str, ...] = tuple(
             "session_user_mismatch",
             "is_sup_host",
             "host_owner_known",
+            "recent_usb_count_24h",
+            "recent_usb_count_7d",
         )
     )
 )
