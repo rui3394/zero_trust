@@ -109,6 +109,24 @@ def corpus(tmp_path_factory) -> Path:
     return base
 
 
+def test_prepare_cert_full_mode_handles_dropped_post_test_rows() -> None:
+    """Full-stream mode (`topology_source=None`) must stay contiguous when post-test rows are dropped."""
+    from zt_engine.pipeline import load_config, prepare_cert
+
+    df = _cert_frame(n_users=10, n_events=90, seed=7)
+    # Interleave a few post-test rows in the middle so filtering creates non-contiguous indices.
+    df.loc[df.index[::17], "timestamp"] = pd.Timestamp("2011-06-02 10:00:00")
+    cfg = load_config(ROOT / "configs" / "colab_t4_full.yaml")
+    cfg["split"]["unseen_user_ratio"] = 0.2
+    prepared = prepare_cert(df, cfg, topology_source=None)
+    assert prepared.dropped_after_test_window > 0
+    assert list(prepared.ctx.index) == list(range(len(prepared.ctx)))
+    expected = len(prepared.splits.train) - (
+        int(prepared.splits.train["eval_is_malicious_event"].sum()) if cfg["training"]["purge_train_malicious"] else 0
+    )
+    assert int(prepared.loss_mask.sum()) == expected
+
+
 def test_run_mvp_end_to_end_on_synthetic_corpus(corpus: Path) -> None:
     from zt_engine.pipeline import run_mvp
 

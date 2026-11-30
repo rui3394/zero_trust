@@ -81,12 +81,10 @@ def prepare_cert(df: pd.DataFrame, config: dict[str, Any], *, topology_source: p
     split_cfg = config["split"]
     seed = int(config["project"].get("seed", 42))
     set_purge_train_malicious(bool(config.get("training", {}).get("purge_train_malicious", False)))
-    df = df.reset_index(drop=True)
     test_end = pd.Timestamp(split_cfg["test"][1]) + pd.Timedelta(days=1)
     dropped = int((df["timestamp"] >= test_end).sum())
-    df = df[df["timestamp"] < test_end]
-    full = df if topology_source is None else topology_source
-    full = full[full["timestamp"] < test_end]
+    df = df[df["timestamp"] < test_end].reset_index(drop=True)
+    full = df if topology_source is None else topology_source[topology_source["timestamp"] < test_end].reset_index(drop=True)
 
     roles = df.groupby("subject_id", observed=True)["subject_role_tier"].first()
     unseen = select_unseen_users(roles, ratio=float(split_cfg.get("unseen_user_ratio", 0.10)), seed=seed)
@@ -103,7 +101,7 @@ def prepare_cert(df: pd.DataFrame, config: dict[str, Any], *, topology_source: p
     # Causal context over the complete stream, then sliced down to the evaluated users.
     full_ctx = apply_train_fitted_context(full, artifacts["owner_pc_map"], baseline_stats=artifacts)
     if topology_source is None:
-        ctx = full_ctx
+        ctx = full_ctx.sort_values("timestamp", kind="stable").reset_index(drop=True)
     else:
         if "event_seq" not in df or "event_seq" not in full_ctx:
             raise KeyError("both Parquets need `event_seq`; re-run scripts/run_etl.py")
