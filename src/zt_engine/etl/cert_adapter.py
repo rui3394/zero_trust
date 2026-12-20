@@ -1,4 +1,4 @@
-"""CERT r5.2 streaming adapter with point-in-time LDAP join and stratified MVP sampling."""
+"""CERT r5.2 / r6.2 streaming adapter with point-in-time LDAP join and stratified MVP sampling."""
 
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ from zt_engine.schema import ActionCanonical, AssetSensitivity, RoleTier
 
 CERT_DATE_FORMAT = "%m/%d/%Y %H:%M:%S"
 CERT_DATASET_TAG = "5.2"
+CERT_SCENARIOS = (1, 2, 3, 4, 5)  # r5.2 ships 1-4; r6.2 adds scenario 5. Absent folders are skipped.
 
 # Column whitelist per source table. `file.csv` never reads its `content` text column.
 SOURCE_COLUMNS: dict[str, list[str]] = {
@@ -57,20 +58,24 @@ def map_role_tier(role: str) -> str:
     return RoleTier.OTHER.value
 
 
-def load_cert_answers(answers_dir: str | Path) -> tuple[pd.DataFrame, set[str]]:
-    """Load `insiders.csv` (dataset == 5.2, 99 users) and exact malicious `event_id` set."""
+def load_cert_answers(answers_dir: str | Path, *, dataset_tag: str = CERT_DATASET_TAG) -> tuple[pd.DataFrame, set[str]]:
+    """Load `insiders.csv` (one `dataset` tag; 99 users for 5.2) and the exact malicious `event_id` set.
+
+    Every scenario folder `r<dataset_tag>-<n>` that exists under `answers_dir` is scanned, so r5.2
+    (scenarios 1-4) and r6.2 (1-5) both load without further code changes.
+    """
     answers_dir = Path(answers_dir)
     insiders = pd.read_csv(answers_dir / "insiders.csv", dtype={"dataset": str})
-    insiders = insiders.loc[insiders["dataset"] == CERT_DATASET_TAG].copy()
+    insiders = insiders.loc[insiders["dataset"] == dataset_tag].copy()
     insiders["start"] = pd.to_datetime(insiders["start"], format=CERT_DATE_FORMAT)
     insiders["end"] = pd.to_datetime(insiders["end"], format=CERT_DATE_FORMAT)
     insiders["scenario"] = insiders["scenario"].astype(int)
     insiders = insiders[["user", "scenario", "start", "end", "details"]].reset_index(drop=True)
 
     malicious_ids: set[str] = set()
-    for scenario in (1, 2, 3, 4):
+    for scenario in CERT_SCENARIOS:
         # Per-scenario detail CSVs are headerless; column 1 is the exact `{XXXX-...}` event id.
-        for path in sorted((answers_dir / f"r5.2-{scenario}").glob("*.csv")):
+        for path in sorted((answers_dir / f"r{dataset_tag}-{scenario}").glob("*.csv")):
             events = pd.read_csv(path, header=None, usecols=[0, 1], dtype=str)
             malicious_ids.update(events[1].str.strip("{} "))
     return insiders, malicious_ids
@@ -217,10 +222,11 @@ def iter_cert_canonical_chunks(
     *,
     selected_users: Iterable[str] | None = None,
     chunksize: int = 200_000,
+    dataset_tag: str = CERT_DATASET_TAG,
 ) -> Iterator[pd.DataFrame]:
     """Yield canonical 12-field DataFrames from logon, device, and file (skipping `content`)."""
     cert_dir = Path(cert_dir)
-    insiders, malicious_ids = load_cert_answers(cert_dir / "answers")
+    insiders, malicious_ids = load_cert_answers(cert_dir / "answers", dataset_tag=dataset_tag)
     ldap_lookup = build_ldap_lookup(load_point_in_time_ldap(cert_dir / "LDAP"))
     decoys = set(pd.read_csv(cert_dir / "decoy_file.csv")["decoy_filename"])
     selected = None if selected_users is None else set(selected_users)

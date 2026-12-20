@@ -647,7 +647,6 @@ def test_colab_config_has_every_key_the_pipeline_reads() -> None:
     from zt_engine.models.m3_behavior import resolve_device
     from zt_engine.pipeline import load_config
 
-
     for name in ("mvp_local_cpu.yaml", "colab_t4_full.yaml"):
         config = load_config(ROOT / "configs" / name)
         proc = config["processed_data"]
@@ -659,9 +658,41 @@ def test_colab_config_has_every_key_the_pipeline_reads() -> None:
         assert config["outputs"]["dir"] and config["outputs"]["checkpoints_dir"]
         assert {"training", "policy", "hard_gates", "calibration", "zero_shot", "context"} <= set(config)
         assert isinstance(config["training"]["purge_train_malicious"], bool)
+        # V2.0 switches: every key the pipeline reads for the shrinkage, the deeper context forest,
+        # the joint channel, the logoff residual and the SA-ZT exemption.
+        assert {"enabled", "kappa", "alpha_dev", "alpha_nll", "trim_q", "dev_std_floor", "nll_std_floor", "min_user_events"} <= set(config["models"]["m3_behavior"]["bayesian_shrinkage"])
+        assert {"max_samples", "user_shift_prior", "tail_start", "tail_slope"} <= set(config["models"]["m5_context"])
+        assert {"enabled", "use_random_proj", "n_raw_trees", "n_proj_groups", "trees_per_proj", "max_samples", "weight", "corroboration_p"} <= set(config["models"]["m6_joint"])
+        assert "logoff_residual_carry" in config["session_risk"] and "inactive_offhours_usb_no_step_up" in config["policy"]
     colab = load_config(ROOT / "configs" / "colab_t4_full.yaml")
     assert colab["project"]["device"] == "auto" and colab["processed_data"]["cert_full_parquet"]
     assert str(resolve_device("auto")) in ("cpu", "cuda")
+
+
+def test_local_and_colab_configs_share_every_algorithm_parameter() -> None:
+    """The sealed V2.0 configuration: both configs carry the same law and the same switches, and differ
+    only in scale (M3 training schedule, users, paths, device, outputs)."""
+    from zt_engine.engine.fusion import DEFAULT_WEIGHTS
+    from zt_engine.pipeline import load_config
+
+    local = load_config(ROOT / "configs" / "mvp_local_cpu.yaml")
+    colab = load_config(ROOT / "configs" / "colab_t4_full.yaml")
+    assert local["split"] == colab["split"]
+    schedule = {"epochs", "batch_size", "steps_per_epoch", "samples_per_epoch"}
+    for name in local["models"]:
+        if name == "m3_behavior":
+            assert {k: v for k, v in local["models"][name].items() if k not in schedule} == {k: v for k, v in colab["models"][name].items() if k not in schedule}
+        else:
+            assert local["models"][name] == colab["models"][name], name
+    for section in ("fusion", "session_risk", "training", "policy", "hard_gates", "calibration", "zero_shot", "context", "evaluation"):
+        assert local.get(section) == colab.get(section), section
+    # The sealed law and switches, spelled out so a later edit cannot drift them silently.
+    assert local["fusion"]["mode"] == "noisy_or" and local["training"]["purge_train_malicious"] is False
+    m5, m6 = local["models"]["m5_context"], local["models"]["m6_joint"]
+    assert (m5["max_samples"], m5["tail_start"], m5["tail_slope"]) == (16384, 2.0, 0.40)
+    assert m6["enabled"] is True and m6["use_random_proj"] is False and m6["n_raw_trees"] + m6["n_proj_groups"] * m6["trees_per_proj"] == 128
+    assert m6["weight"] == DEFAULT_WEIGHTS["m6_joint"] == 0.55
+    assert local["session_risk"]["logoff_residual_carry"] is True and local["policy"]["inactive_offhours_usb_no_step_up"] is True
 
 
 def _pipeline_ready(frame: pd.DataFrame) -> pd.DataFrame:
@@ -1321,3 +1352,499 @@ def test_baselines_run_causally_with_finite_scores() -> None:
 
     md = render_baseline_comparison_md(results, meta={"total_events": len(df), "test_events": len(prepared.splits.test), "test_positives": int(prepared.splits.test["eval_is_malicious_event"].sum()), "unseen_users": len(prepared.splits.unseen_users), "device": "cpu"})
     assert "ISFL-AE (IEEE TIFS'26)" in md and "LAN-Unsup (IEEE TIFS'24)" in md and "GIDS-Lite (ACM CCS'26)" in md
+
+
+# --------------------------------------------------------------------------- V2.0: shrinkage, joint channel, guards
+def _six_channel_frame(n_users: int = 30, n_events: int = 70, seed: int = 5) -> pd.DataFrame:
+    """Synthetic CERT-like stream carrying every context column the six channels read."""
+    rng = np.random.RandomState(seed)
+    roles = ["ITAdmin", "Sup", "Engineer", "LineWorker", "FieldOps", "Other"]
+    actions = ["Logon", "Logoff", "File_Read", "File_Write", "Device_Event"]
+    rows = []
+    for user in range(n_users):
+        role = roles[user % len(roles)]
+        for i in range(n_events):
+            action = str(rng.choice(actions, p=[0.25, 0.2, 0.3, 0.1, 0.15]))
+            rows.append(
+                {
+                    "timestamp": pd.Timestamp("2010-01-04 08:00") + pd.Timedelta(hours=137 * i + 5 * user, minutes=int(rng.randint(0, 300))),
+                    "subject_id": f"U{user:03d}", "subject_role_tier": role, "subject_domain": ["R&D", "MFG", "ADMIN"][user % 3],
+                    "host_id": "PC-9999" if rng.rand() < 0.08 else f"PC-{user:04d}",
+                    "asset_id": "host_access" if action in ("Logon", "Logoff", "Device_Event") else f"local|{rng.choice(['doc', 'pdf'])}|doc",
+                    "asset_sensitivity": int(rng.choice([1, 2, 3], p=[0.1, 0.2, 0.7])), "action_canonical": action,
+                    "exfil_channel_flag": action == "File_Write" and rng.rand() < 0.3, "device_alert_level": 0.0,
+                    "cross_domain_flag": bool(rng.rand() < 0.1), "usb_mounted": action == "Device_Event" and rng.rand() < 0.8,
+                    "removable_exe_write": False, "subject_supervisor_id": f"U{user - 1:03d}" if user % 7 == 3 else "",
+                    "subject_ldap_active": bool(rng.rand() > 0.03), "event_seq": len(rows),
+                    "eval_is_malicious_event": False, "eval_is_insider_window": False, "eval_is_decoy_hit": False,
+                    "eval_is_itadmin": role == "ITAdmin", "eval_scenario_id": 0, "eval_is_sup_pc": False,
+                }
+            )
+    return pd.DataFrame(rows).sort_values("timestamp", kind="stable").reset_index(drop=True)
+
+
+def test_m3_bayesian_shrinkage_cold_start_and_causality() -> None:
+    """Unseen users (`n_u = 0`) keep the role reference bit for bit; profiled users shrink inside
+    floored scales fitted on train only; the shrunk score is strictly causal."""
+    import torch
+
+    from zt_engine.models.m3_behavior import DEFAULT_SHRINKAGE, M3TrainData, BehaviorTrustModel
+
+    cfg = dict(DEFAULT_SHRINKAGE)
+    torch.manual_seed(0)
+    frame = _synthetic_context_frame(n_users=6, n_events=80, seed=11)
+    loss = np.ones(len(frame), dtype=bool)
+    common = dict(window_size=20, hidden_dim=16, device="cpu")
+    shrink = BehaviorTrustModel(bayesian_shrinkage=cfg, **common).fit(M3TrainData(df=frame, loss_mask=loss), epochs=1, batch_size=16, seed=0)
+    plain = BehaviorTrustModel(bayesian_shrinkage={"enabled": False}, **common).fit(M3TrainData(df=frame, loss_mask=loss), epochs=1, batch_size=16, seed=0)
+
+    # (a) cold start: a user without train history is never charged for the missing baseline.
+    ghost = frame[frame["subject_id"] == "U001"].copy()
+    ghost["subject_id"] = "UNSEEN"
+    probe = pd.concat([frame, ghost], ignore_index=True)
+    unseen = (probe["subject_id"] == "UNSEEN").to_numpy()
+    on, off = shrink.score_frame(probe), plain.score_frame(probe)
+    assert "UNSEEN" not in shrink.user_count
+    for left, right in (
+        (on.trust, off.trust),
+        (on.extras["nll_ratio"], off.extras["nll_ratio"]),
+        (on.extras["deviation_ratio"], off.extras["deviation_ratio"]),
+    ):
+        assert np.array_equal(left[unseen], right[unseen])
+    assert np.abs(on.trust[~unseen] - off.trust[~unseen]).max() > 1e-4  # ... while profiled users do shrink
+
+    # (b) profiled users: 5%-trimmed own prototype, scales floored at a share of the role's scale.
+    stats, table = shrink._user_stats, shrink.shrink
+    assert len(shrink.user_count) == 6 and set(shrink.user_count.values()) == {79}  # every event but the first has depth >= 1
+    for user, index in shrink._user_index.items():
+        role = frame.loc[frame["subject_id"] == user, "subject_role_tier"].iloc[0]
+        n_u, _, s_dev, _, s_nll = stats[index]
+        assert 0.0 < n_u / (n_u + cfg["kappa"]) < 1.0
+        assert s_dev >= cfg["dev_std_floor"] * table["dev_scale"][role] - 1e-12
+        assert s_nll >= cfg["nll_std_floor"] * table["nll_scale"][role] - 1e-12
+    rows = np.flatnonzero((frame["subject_id"] == "U000").to_numpy() & (shrink._fitted_cache["depth"] >= 1))
+    keep = int(np.ceil(cfg["trim_q"] * len(rows)))
+    trimmed = rows[np.argsort(shrink._fitted_cache["dev"][rows], kind="stable")[:keep]]
+    hidden = shrink._fitted_cache["states"][trimmed].astype(np.float64)
+    proto = hidden.mean(axis=0)
+    d_user = 1.0 - (hidden * proto / np.linalg.norm(proto)).sum(axis=1)
+    median = float(np.median(d_user))
+    mad = 1.4826 * float(np.median(np.abs(d_user - median)))
+    first = shrink._user_index["U000"]
+    assert stats[first, 1] == pytest.approx(median, abs=1e-12)
+    assert stats[first, 2] == pytest.approx(max(mad, cfg["dev_std_floor"] * table["dev_scale"]["ITAdmin"]), rel=1e-9)
+
+    # (c) strictly causal: perturbing steps >= t + 1 leaves every quantity up to t untouched.
+    base = _synthetic_context_frame(n_users=1, n_events=24, seed=3)
+    rng = np.random.RandomState(0)
+    t = int(rng.randint(4, 20))
+    before, after = shrink.score_frame(base), shrink.score_frame(_perturb_later_steps(base, t, rng))
+    for name in ("trust", "confidence"):
+        assert np.max(np.abs(getattr(before, name)[: t + 1] - getattr(after, name)[: t + 1])) < 1e-6
+    for name in ("nll_ratio", "deviation_ratio", "state_vec"):
+        assert np.max(np.abs(before.extras[name][: t + 1] - after.extras[name][: t + 1])) < 1e-6
+    assert before.extras["state_vec"].shape == (24, 16) and before.extras["state_vec"].dtype == np.float32
+    assert np.allclose(np.linalg.norm(before.extras["state_vec"], axis=1), 1.0, atol=1e-5)
+
+
+@pytest.mark.parametrize("use_random_proj", [True, False])
+def test_m6_joint_anti_leakage_role_buckets_and_online_parity(use_random_proj: bool) -> None:
+    """The joint channel refuses leaking columns, isolates ITAdmin separately, and its batch and
+    single-request paths agree with and without the random projections."""
+    import zt_engine.pipeline as pipeline_module
+    from zt_engine.models.m6_joint import (
+        ITADMIN_BUCKET,
+        ITADMIN_MIN_ROWS,
+        NONADMIN_BUCKET,
+        NON_ADMIN_ROLES,
+        TAIL_DEPTH,
+        TAIL_SLOPE,
+        TAIL_START,
+        M6_RAW_INPUT_COLUMNS,
+        JointIsolationModel,
+    )
+
+    # (a) the raw input list is clean, and the leaking columns are exactly the ones it must refuse.
+    assert len(M6_RAW_INPUT_COLUMNS) == 18 and find_leaking_columns(M6_RAW_INPUT_COLUMNS) == []
+    assert find_leaking_columns([*M6_RAW_INPUT_COLUMNS, "device_alert_level", "eval_is_malicious_event"]) == ["device_alert_level", "eval_is_malicious_event"]
+    assert not {"device_alert_level", "m3_nll_ratio", "m3_dev_ratio"} & set(M6_RAW_INPUT_COLUMNS)
+
+    prepared = pipeline_module.prepare_cert(_six_channel_frame(), _small_config())
+    train = prepared.splits.train.reset_index(drop=True)
+    rng = np.random.RandomState(0)
+    states = rng.normal(size=(len(train), 16)).astype(np.float32)
+    states /= np.linalg.norm(states, axis=1, keepdims=True)
+    model = JointIsolationModel(seed=42, use_random_proj=use_random_proj).fit(train, state_vec=states)
+    roles = train["subject_role_tier"].astype(str).to_numpy()
+    admin = roles == "ITAdmin"
+    assert int(admin.sum()) >= ITADMIN_MIN_ROWS
+
+    # (b) role buckets: ITAdmin is isolated on its own; everybody else shares one forest.
+    assert model.shared_bucket is False and set(model.buckets) == {ITADMIN_BUCKET, NONADMIN_BUCKET}
+    assert model.buckets[ITADMIN_BUCKET].with_role is False and model.buckets[NONADMIN_BUCKET].with_role is True
+    assert len(NON_ADMIN_ROLES) == 5 and "ITAdmin" not in NON_ADMIN_ROLES
+    own, shared = model.buckets[ITADMIN_BUCKET].forest, model.buckets[NONADMIN_BUCKET].forest
+    assert len(own.roots) == len(shared.roots) == 128 and not np.array_equal(own.threshold, shared.threshold)
+    assert model.fit_log[ITADMIN_BUCKET]["raw_trees"] == (96 if use_random_proj else 128)
+    assert model.fit_log[ITADMIN_BUCKET]["oblique_trees"] == (32 if use_random_proj else 0)
+    assert model.fit_log[NONADMIN_BUCKET]["oblique_trees"] == (32 if use_random_proj else 0)
+    routing = dict((bucket.name, len(rows)) for bucket, rows in model._assignments(roles))
+    assert routing == {NONADMIN_BUCKET: int((~admin).sum()), ITADMIN_BUCKET: int(admin.sum())}
+    assert model.buckets[ITADMIN_BUCKET].tail == {}  # ITAdmin is calibrated on its own bucket only
+    assert set(model.buckets[NONADMIN_BUCKET].tail) <= set(NON_ADMIN_ROLES)
+
+    # (c) batch == single request, on the same causal state vectors.
+    probe = prepared.ctx.reset_index(drop=True).iloc[:600]
+    states_probe = rng.normal(size=(len(probe), 16)).astype(np.float32)
+    states_probe /= np.linalg.norm(states_probe, axis=1, keepdims=True)
+    batch = model.score_columns(model.columns_of(probe), state_vec=states_probe)
+    single = [model.score_row(row, m3_state=states_probe[i]) for i, row in probe.iterrows()]
+    assert max(abs(float(s.trust[0]) - batch.trust[i]) for i, s in enumerate(single)) < 1e-5
+    assert max(abs(float(s.confidence[0]) - batch.confidence[i]) for i, s in enumerate(single)) == 0.0
+    assert max(abs(float(s.extras["isolation_score"][0]) - batch.extras["isolation_score"][i]) for i, s in enumerate(single)) == 0.0
+    assert np.array_equal(batch.trust, np.exp(-TAIL_SLOPE * np.clip(-np.log10(batch.extras["tail_quantile"]) - TAIL_START, 0.0, TAIL_DEPTH)))
+    assert (batch.confidence == 0.80).all() and np.isfinite(batch.trust).all() and batch.trust.min() < 0.9
+    unseen_action = model.score_row(dict(probe.iloc[0].to_dict(), action_canonical="Cmd_Exec"), m3_state=states_probe[0])
+    assert unseen_action.confidence[0] == 0.25 and "m6_joint_unseen_action_class" in unseen_action.reasons[0]
+
+    # (d) the leaking columns change nothing even when present, and a missing state is tolerated.
+    hostile = probe.copy()
+    hostile["device_alert_level"], hostile["eval_is_malicious_event"] = 1.0, True
+    hostile["m3_nll_ratio"], hostile["m3_dev_ratio"] = 99.0, 99.0
+    dirty = model.score_columns(model.columns_of(hostile), state_vec=states_probe)
+    assert np.array_equal(dirty.trust, batch.trust) and np.array_equal(dirty.confidence, batch.confidence)
+    without_state = model.score_columns(model.columns_of(probe))
+    assert np.isfinite(without_state.trust).all() and without_state.trust.shape == batch.trust.shape
+
+    # (e) too few ITAdmin train rows: one shared bucket instead of a forest of its own.
+    few = pd.concat([train[~admin].iloc[:500], train[admin].iloc[: ITADMIN_MIN_ROWS - 1]])
+    small = JointIsolationModel(seed=42, use_random_proj=use_random_proj).fit(few, state_vec=rng.normal(size=(len(few), 16)).astype(np.float32))
+    assert small.shared_bucket is True and len(small.buckets) == 1
+    routed = [(bucket.name, len(rows)) for bucket, rows in small._assignments(np.array(["ITAdmin", "Engineer", "Sup"], dtype=object))]
+    assert routed == [(NONADMIN_BUCKET, 3)]  # everybody, ITAdmin included, through the one shared forest
+
+
+def test_m2_unseen_user_daytime_usb_neutral_and_offhours_penalized() -> None:
+    """An unseen user's daytime mount on the own terminal is a neutral low-confidence prior; the
+    high-risk evidence keeps the full penalty, and seen users keep their own baseline."""
+    from zt_engine.models.m2_device import (
+        ROUTINE_USB_CONFIDENCE,
+        TRUST_EXE_WRITE,
+        TRUST_FOREIGN_HOST,
+        TRUST_OFF_HOURS,
+        TRUST_ROUTINE,
+        TRUST_UNUSUAL_USER,
+        TRUST_UNKNOWN_USER_USB,
+        UNKNOWN_USB_ROUTINE_CONF,
+        UNKNOWN_USER_CONFIDENCE,
+        UNKNOWN_USER_USB_HABIT_7D,
+        DeviceTrustModel,
+    )
+
+    train = pd.DataFrame(
+        {
+            "subject_id": ["U1"] * 30 + ["U2"] * 30, "subject_role_tier": ["Engineer"] * 60,
+            "action_canonical": ["Device_Event"] * 30 + ["Logon"] * 30, "usb_mounted": [True] * 30 + [False] * 30,
+            "device_alert_level": [0.0] * 60, "host_class": [1] * 60, "is_off_hours": [False] * 60,
+            "removable_exe_write": [False] * 60,
+        }
+    )
+    m2 = DeviceTrustModel().fit(train)
+    probe = pd.DataFrame(
+        {
+            #          day/own  night/own  habit 7d  day/foreign  exe write  day/own   seen, never used USB
+            "subject_id": ["NEW"] * 6 + ["U2"], "subject_role_tier": ["Engineer"] * 7,
+            "action_canonical": ["Device_Event"] * 7, "usb_mounted": [True] * 7, "device_alert_level": [0.0] * 7,
+            "host_class": [1, 1, 1, 3, 1, 1, 1], "is_off_hours": [False, True, False, False, False, False, False],
+            "removable_exe_write": [False, False, False, False, True, False, False],
+            "recent_usb_count_24h": [1.0, 1.0, 5.0, 1.0, 1.0, 1.0, 0.0],
+            "recent_usb_count_7d": [1.0, 1.0, float(UNKNOWN_USER_USB_HABIT_7D), 1.0, 1.0, 1.0, 0.0],
+        }
+    )
+    s = m2.score_frame(probe)
+    assert TRUST_UNKNOWN_USER_USB == 0.78 and UNKNOWN_USB_ROUTINE_CONF == 0.25 and UNKNOWN_USER_USB_HABIT_7D == 5
+    # daytime mount on the own terminal by an unseen user: neutral prior, low confidence, no penalty reason
+    assert s.trust[0] == pytest.approx(TRUST_UNKNOWN_USER_USB) and s.confidence[0] == UNKNOWN_USB_ROUTINE_CONF
+    assert "m2_unusual_usb_user" not in s.reasons[0]
+    # an established trailing-7d habit is routine even without train history
+    assert s.trust[2] == pytest.approx(TRUST_ROUTINE) and s.confidence[2] == ROUTINE_USB_CONFIDENCE == 0.45
+    # off-hours / foreign terminal / executable write: the full penalty at the raised confidence
+    assert s.trust[1] == pytest.approx(TRUST_OFF_HOURS) == 0.35 and s.confidence[1] == UNKNOWN_USER_CONFIDENCE == 0.60
+    assert s.trust[3] == pytest.approx(TRUST_FOREIGN_HOST) == 0.30 and s.confidence[3] == UNKNOWN_USER_CONFIDENCE
+    assert s.trust[4] == pytest.approx(TRUST_EXE_WRITE) == 0.15 and s.confidence[4] == UNKNOWN_USER_CONFIDENCE
+    assert "m2_usb_off_hours" in s.reasons[1] and "m2_usb_on_foreign_host" in s.reasons[3]
+    assert "m2_exe_written_to_removable_media" in s.reasons[4]
+    # a seen user who never used removable media in training keeps the old strong penalty
+    assert s.trust[6] == pytest.approx(TRUST_UNUSUAL_USER) and s.confidence[6] >= 0.85
+    assert "m2_unusual_usb_user" in s.reasons[6]
+
+
+def test_m4_non_asset_idle_confidence_and_sazt_inactive_offhours_usb() -> None:
+    """Logon / Logoff / device telemetry on a public asset is idle for M4, and SA-ZT no longer
+    exempts the own-terminal read of a roster-less account off hours with removable media attached."""
+    from zt_engine.engine.fusion import FusedTrustResult
+    from zt_engine.engine.mock_pep import DecisionAction
+    from zt_engine.engine.policy_sazt import SAZTPolicyEngine
+    from zt_engine.models.m4_permission import NON_ASSET_ACTIONS, NON_ASSET_IDLE_CONFIDENCE, PermissionMatchModel
+
+    train = pd.DataFrame(
+        {
+            # U1 logs on a lot but never logs off, mounts media or reads files on the record.
+            "subject_id": ["U1"] * 8000 + ["U2"] * 150 + ["U3"] * 100 + ["U4"] * 400,
+            "subject_role_tier": ["Engineer"] * 8650,
+            "action_canonical": ["Logon"] * 8000 + ["Logoff"] * 150 + ["Device_Event"] * 100 + ["File_Read"] * 400,
+            "asset_sensitivity": [3] * 8650, "exfil_channel_flag": [False] * 8650, "cross_domain_flag": [False] * 8650,
+        }
+    )
+    m4 = PermissionMatchModel().fit(train)
+    probe = pd.DataFrame(
+        {
+            "subject_id": ["U1"] * 5 + ["U4"], "subject_role_tier": ["Engineer"] * 6,
+            #     routine Logon | Logoff U1 never does | Device_Event idem | c1 asset | export channel | routine File_Read
+            "action_canonical": ["Logon", "Logoff", "Device_Event", "Logon", "Logon", "File_Read"],
+            "asset_sensitivity": [3, 3, 3, 1, 3, 3], "exfil_channel_flag": [False, False, False, False, True, False],
+            "cross_domain_flag": [False] * 6,
+        }
+    )
+    s = m4.score_frame(probe)
+    assert NON_ASSET_ACTIONS == frozenset({"Logon", "Logoff", "Device_Event"}) and NON_ASSET_IDLE_CONFIDENCE == 0.25
+    assert s.trust[0] > 0.95 and s.confidence[0] == NON_ASSET_IDLE_CONFIDENCE  # a trusted non-asset event is idle
+    assert (s.trust[1:3] < 0.95).all() and (s.confidence[1:3] == 0.9).all()  # an untrusted one still carries evidence
+    assert s.confidence[3] == 0.9 and s.confidence[4] == 0.9  # a classified (c1) asset / an export channel is evidence
+    assert s.trust[5] > 0.95 and s.confidence[5] == 0.9  # ... and a trusted data action is never idle
+
+    policy = SAZTPolicyEngine()
+    risky = FusedTrustResult(0.10, 0.0, False)
+    read = {"asset_sensitivity": 1, "action_canonical": "File_Read", "host_class": 1, "exfil_channel_flag": False, "subject_role_tier": "Engineer"}
+    assert policy.evaluate(risky, read) is DecisionAction.STEP_UP_AUTH  # a roster account keeps the guard
+    dormant = dict(read, subject_ldap_active=False, is_off_hours=True, usb_mounted=True)
+    assert policy.evaluate(risky, dormant) is DecisionAction.BLOCK  # ... withdrawn only for the full combination
+    assert policy.evaluate(risky, dict(dormant, usb_mounted=False)) is DecisionAction.STEP_UP_AUTH
+    assert policy.evaluate(risky, dict(dormant, is_off_hours=False)) is DecisionAction.STEP_UP_AUTH
+    assert policy.evaluate(risky, dict(dormant, subject_ldap_active=True)) is DecisionAction.STEP_UP_AUTH
+    assert policy.evaluate(FusedTrustResult(0.0, 0.0, True, "GATE_X"), read) is DecisionAction.BLOCK  # never softens a gate
+    assert SAZTPolicyEngine(inactive_offhours_usb_no_step_up=False).evaluate(risky, dormant) is DecisionAction.STEP_UP_AUTH
+    frame = pd.DataFrame(
+        [
+            dict(read, subject_ldap_active=False, is_off_hours=True, usb_mounted=True),
+            dict(read, subject_ldap_active=False, is_off_hours=True, usb_mounted=False),
+            dict(read, subject_ldap_active=True, is_off_hours=True, usb_mounted=True),
+            dict(read, subject_ldap_active=False, is_off_hours=False, usb_mounted=True),
+        ]
+    )
+    expected = ["BLOCK", "STEP_UP_AUTH", "STEP_UP_AUTH", "STEP_UP_AUTH"]
+    assert [a.value for a in policy.evaluate_frame(frame, np.full(4, 0.10), np.zeros(4, dtype=bool))] == expected
+    assert [policy.evaluate(risky, row).value for row in frame.to_dict("records")] == expected
+    # Rule switched off (the V1.5.1 ablation setting): the frame path keeps the exemption everywhere.
+    legacy = SAZTPolicyEngine(inactive_offhours_usb_no_step_up=False)
+    assert [a.value for a in legacy.evaluate_frame(frame, np.full(4, 0.10), np.zeros(4, dtype=bool))] == ["STEP_UP_AUTH"] * 4
+    assert [legacy.evaluate(risky, row).value for row in frame.to_dict("records")] == ["STEP_UP_AUTH"] * 4
+    # Missing context columns are the safe default: on the roster / working hours / no media.
+    bare = frame.drop(columns=["subject_ldap_active", "is_off_hours", "usb_mounted"])
+    assert [a.value for a in policy.evaluate_frame(bare, np.full(4, 0.10), np.zeros(4, dtype=bool))] == ["STEP_UP_AUTH"] * 4
+    assert policy.evaluate(risky, read) is DecisionAction.STEP_UP_AUTH
+
+
+@pytest.mark.parametrize("use_random_proj", [True, False])
+def test_full_6channel_online_matches_batch_zero_mismatch(use_random_proj: bool) -> None:
+    """End-to-end six-channel pipeline: every channel and the fused trust agree online / batch,
+    zero decision mismatches, and `learn=False` scores without any side effect."""
+    import zt_engine.pipeline as pipeline_module
+    from zt_engine.engine.fusion import EXTENDED_MODEL_ORDER
+    from zt_engine.online import OnlineScorer
+
+    config = _small_config()
+    config["models"]["m6_joint"]["use_random_proj"] = use_random_proj
+    prepared = pipeline_module.prepare_cert(_six_channel_frame(), config)
+    pipe = pipeline_module.TrustPipeline(config).fit(prepared)
+    assert pipe.active_models == EXTENDED_MODEL_ORDER and pipe.models["m6_joint"].shared_bucket is False
+    assert pipe.fusion.names == EXTENDED_MODEL_ORDER and pipe.fusion.corroborated_channels == ("m6_joint",)
+    scored = pipe.score(prepared.ctx.reset_index(drop=True), reuse_ctx=True)  # batch, row labels 0..n-1
+    ctx = prepared.ctx.reset_index(drop=True).sort_values("timestamp", kind="stable")  # chronological, labels kept
+    scorer = OnlineScorer(pipe)
+    online = {label: scorer.submit(row) for label, row in ctx.iterrows()}
+    report = pipeline_module.online_consistency(online, scored)
+    for name in (*EXTENDED_MODEL_ORDER, "fused"):
+        assert report[f"max_abs_diff_{name}"] < 1e-5, report
+    assert report["decision_mismatches"] == 0 and report["rows"] == len(ctx)
+    assert scored["trust_m6"].min() < 0.9 and (scored["conf_m6"] == 0.80).all()  # the joint channel is alive
+    assert {"m6_joint", "Full_System"} <= set(pipeline_module.module_ablation(scored))
+
+    # `learn=False` scores identically and leaves every per-subject state untouched.
+    for label in ctx.index.to_numpy()[::97]:
+        row = ctx.loc[label]
+        depths = {subject: state.depth for subject, state in scorer.states.items()}
+        sessions = {key: (slot.accum, slot.last_ts) for key, slot in scorer._session_state.items()}
+        probe = scorer.submit(row, learn=False)
+        assert {subject: state.depth for subject, state in scorer.states.items()} == depths
+        assert {key: (slot.accum, slot.last_ts) for key, slot in scorer._session_state.items()} == sessions
+        live = scorer.submit(row, learn=True)
+        assert abs(probe["fused"].trust_score - live["fused"].trust_score) < 1e-12
+        assert probe["action"] is live["action"]
+
+
+
+@pytest.mark.parametrize(
+    "joint, shrinkage, v2_rules",
+    [(None, False, False), (False, True, False), (True, True, False), (False, True, True)],
+    ids=["step1-2_five_channel", "step3_raw_joint", "step4_hybrid_joint", "step5a_raw_joint_rules_on"],
+)
+def test_v2_step_ablation_switch_combinations_run_end_to_end(tmp_path, request, joint, shrinkage, v2_rules) -> None:
+    """Every setting of the V2.0 switches completes the whole `run_mvp` flow: the frame-based SA-ZT
+    path with the new rule off (it crashed on real data while every unit test ran with it on), a
+    five-channel fusion, and the joint channel in both forest modes."""
+    import yaml
+
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    from tests.test_pipeline_smoke import build_corpus
+
+    from zt_engine.engine.fusion import EXTENDED_MODEL_ORDER, MODEL_ORDER
+    from zt_engine.pipeline import run_mvp
+
+    corpus = build_corpus(tmp_path)
+    config = yaml.safe_load((corpus / "config.yaml").read_text(encoding="utf-8"))
+    models = config["models"]
+    models["m3_behavior"]["bayesian_shrinkage"]["enabled"] = shrinkage
+    models["m6_joint"]["enabled"] = joint is not None
+    if joint is not None:
+        models["m6_joint"]["use_random_proj"] = joint
+    config["session_risk"]["logoff_residual_carry"] = v2_rules
+    config["policy"]["inactive_offhours_usb_no_step_up"] = v2_rules
+    tag = request.node.callspec.id
+    config["outputs"] = {"dir": f"outputs/{tag}", "checkpoints_dir": f"checkpoints/{tag}"}
+    config_path = corpus / f"config_{tag}.yaml"
+    config_path.write_text(yaml.safe_dump(config), encoding="utf-8")
+
+    results = run_mvp(config_path, base_dir=corpus, skip_ablation_b=True)
+
+    six = joint is not None
+    assert tuple(results["active_models"]) == (EXTENDED_MODEL_ORDER if six else MODEL_ORDER)
+    systems = set(results["ablation_a_cert_test_modules"])
+    assert {*MODELS, "Fusion_noGate", "HardGates_only", "Full_System"} <= systems
+    assert ("m6_joint" in systems) is six
+    consistency = results["latency"]["consistency_online_vs_batch"]
+    assert consistency["decision_mismatches"] == 0
+    assert all(value < 1e-5 for key, value in consistency.items() if key.startswith("max_abs_diff")), consistency
+    assert ("max_abs_diff_m6_joint" in consistency) is six
+    decisions = results["test_decisions"]
+    assert decisions and set(decisions) <= {"ALLOW", "STEP_UP_AUTH", "MASK", "BLOCK"}
+    assert {"strict_zero_shot", "unsupervised_target_adapted", "few_shot_0.01", "few_shot_0.05"} <= set(
+        results["zero_shot_cert_to_spedia"]["transfer_settings"]
+    )
+
+
+
+def test_fusion_tail_rank_keeps_every_sealed_knot_and_ramps_only_below_a_knot() -> None:
+    """The survival function is the sealed V1.5.1 rank at every duplicated validation value (no mass
+    bleeds into the empty interval below a value, and the smoothing shifts no cluster), continuous
+    under float noise, and never more than one rank from the sealed law in between."""
+    from zt_engine.engine.fusion import MODEL_ORDER, RANK_SMOOTHING, TailRiskFusion
+
+    def fitted(risks: np.ndarray) -> TailRiskFusion:
+        risks = np.asarray(risks, dtype=np.float64)
+        return TailRiskFusion(names=MODEL_ORDER[:1]).fit(
+            1.0 - risks[:, None], np.ones((len(risks), 1)), np.ones(len(risks), dtype=bool), np.zeros(len(risks), dtype=bool)
+        )
+
+    def p(fusion: TailRiskFusion, x: float) -> float:
+        return float(fusion.tail_probability(1.0 - np.array([[x]]))[0, 0])
+
+    def sealed(risks: np.ndarray, x: np.ndarray) -> np.ndarray:  # the V1.5.1 law itself: `np.interp` over the sorted risks
+        return 1.0 - np.interp(x, np.sort(risks), np.arange(len(risks), dtype=np.float64)) / len(risks)
+
+    # (a) two clusters: both knots keep the sealed value exactly and so does everything beyond the
+    #     top; the open interval is the step (0.50, not the ~0.25 a line between the knots gives at 0.30).
+    risks = np.array([0.0] * 400 + [0.6] * 400)
+    fusion = fitted(risks)
+    window = RANK_SMOOTHING * 0.6 / 800
+    assert fusion._cdf[0]["window"] == window and 0.0 < window < 0.6
+    low, high = 1.0 - 399.0 / 800, 1.0 - 799.0 / 800
+    assert p(fusion, 0.0) == sealed(risks, np.array([0.0]))[0] == low
+    assert p(fusion, 0.6) == sealed(risks, np.array([0.6]))[0] == high and p(fusion, 0.9) == high
+    for x in (-0.1, 1e-6, 0.30, 0.55, 0.6 - window):
+        assert abs(p(fusion, x) - low) < 1e-12, x
+    assert p(fusion, 0.30) == pytest.approx(0.50, abs=1.0 / 800 + 1e-12)
+
+    # (b) the band below the upper knot is one straight ramp between the steps; the whole range is monotone.
+    band = np.linspace(0.6 - window, 0.6, 401)
+    values = np.array([p(fusion, x) for x in band])
+    assert np.allclose(values, low + (high - low) * (band - (0.6 - window)) / window, atol=1e-12)
+    values = np.array([p(fusion, x) for x in np.linspace(-0.2, 0.8, 2001)])
+    assert np.all(np.diff(values) <= 1e-12) and values[-1] == high
+
+    # (c) float noise: the steepest slope is one cluster jump spread over one window.
+    bound = 2e-7 * 400.0 / window / 800 * (1.0 + 1e-6) + 1e-15
+    for x in (-0.1, 0.3, 0.55, 0.6 - window, 0.6 - window / 2, 0.6, 0.7):
+        assert abs(p(fusion, x + 1e-7) - p(fusion, x - 1e-7)) <= bound, x
+
+    # (d) a multi-cluster channel: every validation row keeps exactly the sealed rank; away from the
+    #     bands the step is within one rank of it and never on the more extreme side.
+    clusters = np.array([0.0] * 500 + [0.2] * 300 + [0.5] * 200 + [0.9] * 100)
+    fusion = fitted(clusters)
+    assert np.array_equal(fusion.tail_probability(1.0 - clusters[:, None])[:, 0], sealed(clusters, clusters))
+    mid = np.array([0.1, 0.35, 0.7])
+    forward = fusion.tail_probability(1.0 - mid[:, None])[:, 0]
+    assert np.all(0.0 <= forward - sealed(clusters, mid)) and np.all(forward - sealed(clusters, mid) <= 1.0 / 1100 + 1e-15)
+
+    # (e) a dense channel (every value unique): a few ranks at most from the sealed law, and continuous.
+    dense = np.linspace(0.0, 1.0, 3000)
+    fusion = fitted(dense)
+    probe = np.linspace(0.0, 1.0, 1501)
+    forward = fusion.tail_probability(1.0 - probe[:, None])[:, 0]
+    assert np.max(np.abs(forward - sealed(dense, probe))) * 3000 <= 6.0
+    window = fusion._cdf[0]["window"]
+    bound = 2e-7 * 6.0 / window / 3000 * (1.0 + 1e-6) + 1e-15
+    for x in probe[::150]:
+        assert abs(p(fusion, x + 1e-7) - p(fusion, x - 1e-7)) <= bound, x
+
+
+def test_sazt_missing_ldap_column_defaults_to_on_the_roster_on_both_paths() -> None:
+    """Only `subject_ldap_active` missing (off hours, removable media attached): the frame path keeps
+    the exemption like the single-request path does, instead of reading the default as 'departed'."""
+    from zt_engine.engine.fusion import FusedTrustResult
+    from zt_engine.engine.mock_pep import DecisionAction
+    from zt_engine.engine.policy_sazt import SAZTPolicyEngine
+
+    policy = SAZTPolicyEngine()
+    risky = FusedTrustResult(0.10, 0.0, False)
+    rows = [
+        {"asset_sensitivity": 1, "action_canonical": "File_Read", "host_class": 1, "exfil_channel_flag": False,
+         "subject_role_tier": "Engineer", "is_off_hours": True, "usb_mounted": True}
+        for _ in range(3)
+    ]
+    trust, hard = np.full(3, 0.10), np.zeros(3, dtype=bool)
+    step_up = [DecisionAction.STEP_UP_AUTH] * 3
+    assert list(policy.evaluate_frame(pd.DataFrame(rows), trust, hard)) == step_up
+    assert [policy.evaluate(risky, row) for row in rows] == step_up
+    # The same rows with the column present and the account departed: withdrawn on both paths alike.
+    departed = [dict(row, subject_ldap_active=False) for row in rows]
+    block = [DecisionAction.BLOCK] * 3
+    assert list(policy.evaluate_frame(pd.DataFrame(departed), trust, hard)) == block
+    assert [policy.evaluate(risky, row) for row in departed] == block
+
+
+def test_m3_shrinkage_without_one_profiled_user_falls_back_to_role_ratios() -> None:
+    """Every user below `min_user_events`: no profile is built and scoring is exactly the unshrunk
+    law (instead of indexing an empty profile table)."""
+    import torch
+
+    from zt_engine.models.m3_behavior import DEFAULT_SHRINKAGE, M3TrainData, BehaviorTrustModel
+
+    torch.manual_seed(0)
+    frame = _synthetic_context_frame(n_users=12, n_events=30, seed=9)  # 29 usable events per user, fewer than 50
+    loss = np.ones(len(frame), dtype=bool)
+    common = dict(window_size=8, hidden_dim=16, device="cpu")
+    shrink = BehaviorTrustModel(bayesian_shrinkage=dict(DEFAULT_SHRINKAGE), **common).fit(
+        M3TrainData(df=frame, loss_mask=loss), epochs=1, batch_size=16, seed=0
+    )
+    plain = BehaviorTrustModel(bayesian_shrinkage={"enabled": False}, **common).fit(
+        M3TrainData(df=frame, loss_mask=loss), epochs=1, batch_size=16, seed=0
+    )
+    assert shrink.shrink is not None and shrink._user_index == {} and shrink._user_stats.shape == (0, 5)
+    on, off = shrink.score_frame(frame), plain.score_frame(frame)
+    for left, right in (
+        (on.trust, off.trust), (on.confidence, off.confidence),
+        (on.extras["nll_ratio"], off.extras["nll_ratio"]), (on.extras["deviation_ratio"], off.extras["deviation_ratio"]),
+    ):
+        assert np.array_equal(left, right)

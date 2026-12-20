@@ -9,8 +9,10 @@ of benign validation log-hazard) is carried forward within each `(subject_id, ho
 and decays exponentially with half-life `half_life_sec`. Isolated routine events stay untouched
 (`prev_decayed == 0`), while chained suspicious actions in the same session (such as an off-hours
 USB mount followed by repeated file reads, or repeated peripheral bursts) inherit decayed prior
-evidence. Both batch (`apply_frame`) and single-request (`step_scalar`) paths run the exact same
-scalar recurrence (`< 1e-12` diff).
+evidence. A `Logoff` closes the session and resets the accumulator; with `logoff_residual` on, a
+logoff that ends a risky off-hours / supervisor-host session still shows part of the residual
+hazard on its own line. Both batch (`apply_frame`) and single-request (`step_scalar`) paths run
+the exact same scalar recurrence (`< 1e-12` diff).
 """
 
 from __future__ import annotations
@@ -26,6 +28,8 @@ _LN2 = math.log(2.0)
 TRUST_FLOOR = 1e-6  # prevents log(0) while preserving ranking depth well below 1e-4
 GATE_EXCESS_HAZARD = 1.5  # causal excess log-hazard left in-session after a hard gate fires
 MAX_ACCUM_HAZARD = 6.0
+LOGOFF_RESIDUAL_MIN_DECAYED = 1.5  # a logoff keeps residual hazard only after a risky session
+LOGOFF_RESIDUAL_SHARE = 0.5  # ... and only this share of the usual carry
 
 
 @dataclass
@@ -46,12 +50,14 @@ class SessionRiskAccumulator:
         carry_weight: float = 0.35,
         reset_gap_sec: float = 14400.0,
         mild_fpr: float = 0.05,
+        logoff_residual: bool = True,
     ) -> None:
         self.enabled = bool(enabled)
         self.half_life_sec = float(half_life_sec)
         self.carry_weight = float(carry_weight)
         self.reset_gap_sec = float(reset_gap_sec)
         self.mild_fpr = float(mild_fpr)
+        self.logoff_residual = bool(logoff_residual)
         self.tau_mild: float = 1.0  # corresponding risk quantile (for reporting)
         self.h_mild: float = 0.0  # -log(1 - tau_mild) calibrated on benign val only
         self.is_fitted: bool = False
@@ -81,6 +87,8 @@ class SessionRiskAccumulator:
         hard_gated: bool,
         *,
         learn: bool = True,
+        is_off_hours: bool = False,
+        is_sup_host: bool = False,
     ) -> float:
         """Return session-adjusted pre-gate trust in `(0, 1]` for one request."""
         if not self.enabled or not self.is_fitted:
@@ -103,8 +111,15 @@ class SessionRiskAccumulator:
             else:
                 prev_decayed = slot.accum * math.exp(-_LN2 * dt / max(self.half_life_sec, 1.0))
 
-        # Only amplify follow-up events that already show non-trivial activity; never distort Logoff.
-        h_eff = h_t if action == "Logoff" else (h_t + self.carry_weight * prev_decayed)
+        # Only amplify follow-up events that already show non-trivial activity. A Logoff closes the
+        # session, but one that ends a risky off-hours / supervisor-host session keeps part of the
+        # residual hazard on its own line (the accumulator is still reset below).
+        if action == "Logoff" and not (
+            getattr(self, "logoff_residual", False) and prev_decayed >= LOGOFF_RESIDUAL_MIN_DECAYED and (is_off_hours or is_sup_host)
+        ):
+            h_eff = h_t
+        else:
+            h_eff = h_t + (LOGOFF_RESIDUAL_SHARE if action == "Logoff" else 1.0) * self.carry_weight * prev_decayed
         eff_trust = math.exp(-h_eff)
 
         if learn:
@@ -134,6 +149,10 @@ class SessionRiskAccumulator:
         subjects = df["subject_id"].astype(str).to_numpy()
         hosts = df["host_id"].astype(str).to_numpy()
         actions = df["action_canonical"].astype(str).to_numpy()
+        # Optional context of a logoff: missing columns mean "neither off-hours nor a supervisor host".
+        off_hours = df["is_off_hours"].to_numpy(dtype=bool) if "is_off_hours" in df else np.zeros(len(df), dtype=bool)
+        sup_host = df["is_sup_host"].to_numpy(dtype=bool) if "is_sup_host" in df else np.zeros(len(df), dtype=bool)
+        residual = getattr(self, "logoff_residual", False)
         order = np.argsort(ts_ns, kind="stable")
 
         out = np.empty(len(df), dtype=np.float64)
@@ -165,7 +184,12 @@ class SessionRiskAccumulator:
                     prev_decayed = state_accum[key] * math.exp(-decay_rate * dt)
 
             act = actions[idx]
-            h_eff = h_t if act == "Logoff" else (h_t + carry * prev_decayed)
+            if act == "Logoff" and not (
+                residual and prev_decayed >= LOGOFF_RESIDUAL_MIN_DECAYED and (off_hours[idx] or sup_host[idx])
+            ):
+                h_eff = h_t
+            else:
+                h_eff = h_t + (LOGOFF_RESIDUAL_SHARE if act == "Logoff" else 1.0) * carry * prev_decayed
             out[idx] = math.exp(-h_eff)
 
             if act == "Logoff":

@@ -76,9 +76,8 @@ def _spedia_frame(n: int = 400, seed: int = 1) -> pd.DataFrame:
     )
 
 
-@pytest.fixture(scope="module")
-def corpus(tmp_path_factory) -> Path:
-    base = tmp_path_factory.mktemp("corpus")
+def build_corpus(base: Path) -> Path:
+    """Synthetic CERT + SPEDIA corpus and a small config under `base` (shared with the switch tests)."""
     proc = base / "data" / "processed"
     proc.mkdir(parents=True)
     cert, spedia = _cert_frame(), _spedia_frame()
@@ -109,6 +108,11 @@ def corpus(tmp_path_factory) -> Path:
     return base
 
 
+@pytest.fixture(scope="module")
+def corpus(tmp_path_factory) -> Path:
+    return build_corpus(tmp_path_factory.mktemp("corpus"))
+
+
 def test_prepare_cert_full_mode_handles_dropped_post_test_rows() -> None:
     """Full-stream mode (`topology_source=None`) must stay contiguous when post-test rows are dropped."""
     from zt_engine.pipeline import load_config, prepare_cert
@@ -134,7 +138,7 @@ def test_run_mvp_end_to_end_on_synthetic_corpus(corpus: Path) -> None:
     for key in ("test", "val", "test_policy_guard_off", "ablation_a_cert_test_modules", "ablation_b_purge_train_malicious",
                 "zero_shot_cert_to_spedia", "latency", "fusion", "own_host_readonly_guard", "per_scenario"):
         assert key in results, key
-    assert set(results["ablation_a_cert_test_modules"]) == {"m1_identity", "m2_device", "m3_behavior", "m4_permission", "m5_context",
+    assert set(results["ablation_a_cert_test_modules"]) == {"m1_identity", "m2_device", "m3_behavior", "m4_permission", "m5_context", "m6_joint",
                                                             "Fusion_noGate", "HardGates_only", "Full_System"}
     transfer = results["zero_shot_cert_to_spedia"]["transfer_settings"]
     assert {"strict_zero_shot", "unsupervised_target_adapted", "few_shot_0.01", "few_shot_0.05"} <= set(transfer)

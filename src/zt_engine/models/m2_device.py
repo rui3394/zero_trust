@@ -22,6 +22,10 @@ TRUST_OFF_HOURS = 0.35  # removable media mounted outside working hours (catches
 TRUST_UNUSUAL_USER = 0.45  # a user who rarely/never used removable media during training starts to
 TRUST_FOREIGN_HOST = 0.30  # removable media mounted on a terminal that is not the subject's own
 TRUST_EXE_WRITE = 0.15  # an executable written to removable media
+# Cold start: a user without train history has no personal baseline, which is not itself evidence.
+UNKNOWN_USER_USB_HABIT_7D = 5  # trailing 7-day mounts that establish a habit for an unseen user
+TRUST_UNKNOWN_USER_USB = 0.78  # isolated daytime mount on the own terminal by an unseen user
+UNKNOWN_USB_ROUTINE_CONF = 0.25  # ... scored with a low (neutral-prior) confidence
 
 # Strictly causal per-user 7-day / 24h USB rate surge parameters (pure peripheral telemetry).
 USB_BURST_Z7_START = 1.6  # benign 95th percentile is ~1.54
@@ -43,9 +47,11 @@ class DeviceTrustModel(BaseTrustModel):
     * SPEDIA: `device_alert_level` is the normalized Wazuh level.
     * CERT: pure removable-media telemetry (per-user USB habit baseline, causal 7d/24h mount rate
       surge vs personal baseline, off-hours mount, USB mounted on a non-own terminal, and `.exe`
-      written to removable media). General non-USB terminal ownership stays in M5 to prevent
-      redundant modeling. When no device telemetry is present, epistemic confidence stays low
-      (`0.15`) so M2 never dilutes M3/M4/M5 during fusion.
+      written to removable media). A user without train history is scored from trailing evidence
+      only: a neutral low-confidence prior for a daytime mount on the own terminal, the full
+      penalty for off-hours / foreign-terminal / executable-write evidence. General non-USB
+      terminal ownership stays in M5 to prevent redundant modeling. When no device telemetry is
+      present, epistemic confidence stays low (`0.15`) so M2 never dilutes M3/M4/M5 during fusion.
     """
 
     model_name: str = "m2_device"
@@ -81,6 +87,8 @@ class DeviceTrustModel(BaseTrustModel):
         self.user_events = per_user["size"].to_dict()
         self.routine_users = set(per_user.index[per_user["sum"] >= ROUTINE_USB_EVENTS])
         habitual = user.isin(self.routine_users).to_numpy()
+        # Descriptive only: since the cold-start fix an unseen user is judged by trailing
+        # evidence (`recent_usb_count_7d`), never by how common USB is in the role.
         self.routine_rate_by_role = {
             str(k): float(v)
             for k, v in pd.Series(habitual).groupby(normal["subject_role_tier"].astype(str).to_numpy()).mean().items()
@@ -107,19 +115,19 @@ class DeviceTrustModel(BaseTrustModel):
 
     def _usb_trust(self, c: Mapping[str, np.ndarray]) -> tuple[np.ndarray, np.ndarray, list[np.ndarray]]:
         """Trust for removable-media events, from train-time habit & causal 7d/24h rate baselines."""
-        user, role = c["subject_id"], c["subject_role_tier"]
+        user = c["subject_id"]
         known = np.array([u in self.user_events for u in user])
-        # Users without train history (new / held-out) get their role's habit, never a penalty.
-        routine = np.array([
-            (u in self.routine_users) if u in self.user_events
-            else self.routine_rate_by_role.get(r, self.global_routine_rate) >= 0.5
-            for u, r in zip(user, role)
-        ])
+        # Users without train history (new / held-out) are never charged for the missing baseline
+        # itself: an established trailing-7d habit counts as routine, and anything else gets a
+        # neutral prior. Only real evidence (off-hours / foreign terminal / executable write)
+        # is penalised for them, at the raised `UNKNOWN_USER_CONFIDENCE`.
+        habit = ~known & (c["recent_usb_count_7d"] >= UNKNOWN_USER_USB_HABIT_7D)
+        routine = np.array([(u in self.routine_users) if k else h for u, k, h in zip(user, known, habit)])
         off_hours, host, exe = c["is_off_hours"], c["host_class"], c["removable_exe_write"]
         # Only count foreign-host USB when host ownership is known and not own (0=unknown, 1=own).
         foreign = (host != 1) & (host != 0)
-        trust = np.where(routine, TRUST_ROUTINE, TRUST_UNUSUAL_USER)
-        trust = np.where(off_hours, np.minimum(trust, TRUST_OFF_HOURS), trust)
+        base = np.where(routine, TRUST_ROUTINE, np.where(known, TRUST_UNUSUAL_USER, TRUST_UNKNOWN_USER_USB))
+        trust = np.where(off_hours, np.minimum(base, TRUST_OFF_HOURS), base)
         trust = np.where(foreign, np.minimum(trust, TRUST_FOREIGN_HOST), trust)
         trust = np.where(exe, TRUST_EXE_WRITE, trust)
 
@@ -151,9 +159,11 @@ class DeviceTrustModel(BaseTrustModel):
             burst_trust = TRUST_ROUTINE * np.exp(-2.2 * burst)
             trust = np.where(burst_hit, np.minimum(trust, burst_trust), trust)
 
-        anomalous = (~routine) | off_hours | foreign | exe | (burst >= USB_BURST_CONF_THRESHOLD) | extreme_surge
+        unusual = ~routine & known  # "unusual user" needs a train baseline to be unusual against
+        anomalous = unusual | off_hours | foreign | exe | (burst >= USB_BURST_CONF_THRESHOLD) | extreme_surge
         conf = np.where(anomalous, np.where(known, TELEMETRY_CONFIDENCE, UNKNOWN_USER_CONFIDENCE), ROUTINE_USB_CONFIDENCE)
-        return trust, conf, [~routine, off_hours, foreign, exe, burst_hit, extreme_surge]
+        conf = np.where(~known & ~anomalous, np.where(routine, ROUTINE_USB_CONFIDENCE, UNKNOWN_USB_ROUTINE_CONF), conf)
+        return trust, conf, [unusual, off_hours, foreign, exe, burst_hit, extreme_surge]
 
     def score_columns(self, c: Mapping[str, np.ndarray]) -> FrameScores:
         n = len(c["subject_id"])

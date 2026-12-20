@@ -44,6 +44,38 @@ models:
     steps_per_epoch: 150
     samples_per_epoch: 38400
     lr: 0.001
+    # V2.0: Z-space empirical-Bayes shrinkage toward the subject's own 5%-trimmed reference.
+    # Fitted on the train partition only; unseen users (n_u = 0) keep the pure role reference.
+    bayesian_shrinkage:
+      enabled: true
+      kappa: 250.0
+      alpha_dev: 0.50
+      alpha_nll: 0.35
+      trim_q: 0.95
+      dev_std_floor: 0.55
+      nll_std_floor: 0.60
+      min_user_events: 50
+  m5_context:
+    # V2.0: 16,384 rows per isolation tree (deeper than sklearn's 256 default), per-role
+    # continuous tail mapping, and personal shift tables shrunk toward the role table.
+    max_samples: 16384
+    user_shift_prior: 300.0
+    # Continuous tail: trust = exp(-tail_slope * clip(-log10(role quantile) - tail_start, 0, 2.5)).
+    # The 1% most isolating events start losing trust (hot-calibrated; a 3% start cost M5 a tenth of its PR-AUC).
+    tail_start: 2.0
+    tail_slope: 0.40
+  m6_joint:
+    # V2.0 second-order joint channel: a role-bucket forest of 128 axis-aligned trees over the causal
+    # context block and M3's causal state. `use_random_proj: true` swaps 32 of them for oblique trees
+    # on frozen random projections (paper ablation only: no gain on three seeds, slower per request).
+    enabled: true
+    use_random_proj: false
+    n_raw_trees: 96
+    n_proj_groups: 4
+    trees_per_proj: 8
+    max_samples: 16384
+    weight: 0.55
+    corroboration_p: 0.20
 
 context:
   # `full_train`: fit host ownership on the train-period rows of the full CERT stream
@@ -63,6 +95,8 @@ session_risk:
   carry_weight: 0.20
   reset_gap_sec: 14400.0
   mild_fpr: 0.003
+  # V2.0: a logoff that ends a risky off-hours / supervisor-host session keeps residual hazard.
+  logoff_residual_carry: true
 
 training:
   # false = fully unsupervised default (no 2010 attack labels read by any fitter)
@@ -76,6 +110,8 @@ policy:
   # SA-ZT consequence guard (asset-name agnostic): a read-only access on the subject's own
   # terminal with no export channel is answered with step-up auth, not a session kill.
   own_host_readonly_step_up: true
+  # V2.0: that exemption is withdrawn for a roster-less account off hours with removable media attached.
+  inactive_offhours_usb_no_step_up: true
 
 hard_gates:
   # A gate is kept only if its benign rate on the val split stays under this budget.

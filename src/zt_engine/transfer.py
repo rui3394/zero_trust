@@ -1,4 +1,4 @@
-"""CERT -> SPEDIA transfer at three adaptation levels, each with and without M2.
+"""CERT -> SPEDIA transfer at three adaptation levels, each with and without the peripheral channels.
 
 * strict        : CERT parameters and CERT-validation thresholds, unchanged.
 * unsupervised  : the first `fraction` of the *unlabeled* target stream re-estimates the M5 time
@@ -7,8 +7,8 @@
                   working point; metrics are computed on the remaining rows.
 
 Labels are opened only after adaptation, to score the result. Every variant is reported for the
-full system (M1..M5) and for `without_m2` (zero Wazuh input, critical-device gate off), on labels
-that are not defined by the Wazuh level.
+full system (every active channel) and for `without_m2` (zero Wazuh / peripheral input,
+critical-device gate off), on labels that are not defined by the Wazuh level.
 """
 
 from __future__ import annotations
@@ -19,18 +19,39 @@ import numpy as np
 import pandas as pd
 from sklearn.linear_model import LogisticRegression
 
-from zt_engine.engine.fusion import MODEL_ORDER
+from zt_engine.engine.fusion import MODEL_ORDER, TailRiskFusion
 from zt_engine.eval.metrics import compute_low_fpr_metrics
 from zt_engine.models.base import FrameScores
 from zt_engine.models.m5_context import ContextTrustModel
 
+# The five-channel reference layout. A six-channel pipeline extends `full_m1_to_m5` with the joint
+# channel and drops it from `without_m2` as well, because it also reads `usb_mounted`.
+ZERO_PERIPHERAL_CHANNELS: tuple[str, ...] = ("m2_device", "m6_joint")
 VARIANTS: dict[str, tuple[str, ...]] = {
-    "without_m2": tuple(n for n in MODEL_ORDER if n != "m2_device"),
+    "without_m2": tuple(n for n in MODEL_ORDER if n not in ZERO_PERIPHERAL_CHANNELS),
     "full_m1_to_m5": tuple(MODEL_ORDER),
 }
 LABELS: tuple[str, ...] = ("attacker_host", "high_risk_command", "system_tamper")
 METRIC_KEYS = ("roc_auc", "pr_auc", "recall_at_fpr_0.001", "recall_at_fpr_0.005", "recall_at_fpr_0.01", "recall_at_fpr_0.05")
 GATE_CRITICAL_DEVICE = "GATE_CRITICAL_DEVICE"
+
+
+def active_channels(pipe: Any) -> tuple[str, ...]:
+    """Every channel the fitted pipeline scores (five, or six with the joint channel)."""
+    return tuple(getattr(pipe, "active_models", MODEL_ORDER))
+
+
+def variants_for(pipe: Any) -> dict[str, tuple[str, ...]]:
+    """The two reported variants for this pipeline's channel layout."""
+    active = active_channels(pipe)
+    return {"without_m2": tuple(n for n in active if n not in ZERO_PERIPHERAL_CHANNELS), "full_m1_to_m5": active}
+
+
+def restricted_law(fusion: TailRiskFusion, names: tuple[str, ...]) -> TailRiskFusion:
+    """The fusion law restricted to `names`: itself when they already match, else refitted without the rest."""
+    if tuple(names) == tuple(fusion.names):
+        return fusion
+    return fusion.without(*(m for m in fusion.names if m not in names))
 
 
 def without_labels(frame: pd.DataFrame) -> pd.DataFrame:
@@ -68,7 +89,7 @@ def fused_risk(
     enabled = tuple(g for g in pipe.enabled_gates if "m2_device" in names or g != GATE_CRITICAL_DEVICE)
     gated = compute_hard_gates(frame, scores, enabled=enabled).mask
     base_fusion = fusion_override if fusion_override is not None else pipe.fusion
-    fusion = base_fusion if len(names) == len(MODEL_ORDER) else base_fusion.without(*(m for m in MODEL_ORDER if m not in names))
+    fusion = restricted_law(base_fusion, tuple(names))
     ungated = fusion.fuse(np.column_stack([scores[n].trust for n in names]), np.column_stack([scores[n].confidence for n in names]))
     return np.where(gated, 1.0 + (1.0 - ungated), 1.0 - ungated)
 
@@ -89,9 +110,11 @@ def _report(risk: np.ndarray, labels: dict[str, np.ndarray], sim: np.ndarray, th
 
 def transfer_settings(pipe: Any, scored: pd.DataFrame, *, fraction: float = 0.2, seed: int = 42, shares: tuple[float, ...] = (0.01, 0.05)) -> dict[str, Any]:
     """All transfer settings on one holdout (the last `1 - fraction` of the target stream)."""
-    from zt_engine.pipeline import CONF_COLUMNS, TRUST_COLUMNS
-
     target_fpr = float(pipe.config.get("calibration", {}).get("target_val_fpr", 0.01))
+    active = active_channels(pipe)
+    variants = variants_for(pipe)
+    trust_columns = tuple(f"trust_{n.split('_')[0]}" for n in active)
+    conf_columns = tuple(f"conf_{n.split('_')[0]}" for n in active)
     frame = scored.sort_values("timestamp", kind="stable")
     cut = int(len(frame) * fraction)
     head, rest = frame.iloc[:cut], frame.iloc[cut:]
@@ -100,28 +123,29 @@ def transfer_settings(pipe: Any, scored: pd.DataFrame, *, fraction: float = 0.2,
 
     # ---- 1. strict zero-shot: CERT thresholds applied unchanged ------------------------------
     out["strict_zero_shot"] = {}
-    for variant, names in VARIANTS.items():
+    for variant, names in variants.items():
         out["strict_zero_shot"][variant] = _report(fused_risk(pipe, rest, names), labels, sim, 1.0 - pipe.policy.block_trust)
 
     # ---- 2. unsupervised target adaptation: no label is read ---------------------------------
-    from zt_engine.engine.fusion import TailRiskFusion
-
     head_unlabeled = without_labels(head)
     m5_target = ContextTrustModel(seed=pipe.seed).fit(head_unlabeled)
     head_scores = pipe._frame_scores(head)
     m5_head_s = m5_target.score_columns(m5_target.columns_of(head_unlabeled))
     head_scores["m5_context"] = FrameScores(m5_head_s.trust, m5_head_s.confidence, m5_head_s.hard_gate, m5_head_s.reasons)
-    head_trust = np.column_stack([head_scores[n].trust for n in MODEL_ORDER])
-    head_conf = np.column_stack([head_scores[n].confidence for n in MODEL_ORDER])
+    head_trust = np.column_stack([head_scores[n].trust for n in active])
+    head_conf = np.column_stack([head_scores[n].confidence for n in active])
     target_fusion = TailRiskFusion(
+        names=active,
         tail_mass=pipe.fusion.tail_mass,
         weights=pipe.fusion.weights,
         modes=(pipe.fusion.mode or "noisy_or",),
         fixed_mode=pipe.fusion.mode or "noisy_or",
         seed=pipe.seed,
+        corroborated_channels=getattr(pipe.fusion, "corroborated_channels", ()),
+        corroboration_p_threshold=getattr(pipe.fusion, "corroboration_p_threshold", 0.20),
     ).fit(head_trust, head_conf, np.ones(len(head), dtype=bool), np.zeros(len(head), dtype=bool))
     out["unsupervised_target_adapted"] = {}
-    for variant, names in VARIANTS.items():
+    for variant, names in variants.items():
         head_risk = fused_risk(pipe, head, names, m5_target, target_fusion)
         threshold = float(np.quantile(head_risk[head_risk <= 1.0], 1.0 - target_fpr))
         out["unsupervised_target_adapted"][variant] = _report(
@@ -134,10 +158,10 @@ def transfer_settings(pipe: Any, scored: pd.DataFrame, *, fraction: float = 0.2,
         pick = np.random.RandomState(seed).rand(len(rest)) < share
         key = f"few_shot_{share:g}"
         out[key] = {"labelled_rows": int(pick.sum())}
-        for variant, names in VARIANTS.items():
-            trust = np.column_stack([rest[c].to_numpy(dtype=float) for c, n in zip(TRUST_COLUMNS, MODEL_ORDER) if n in names])
-            conf = np.column_stack([rest[c].to_numpy(dtype=float) for c, n in zip(CONF_COLUMNS, MODEL_ORDER) if n in names])
-            law = pipe.fusion if len(names) == len(MODEL_ORDER) else pipe.fusion.without(*(m for m in MODEL_ORDER if m not in names))
+        for variant, names in variants.items():
+            trust = np.column_stack([rest[c].to_numpy(dtype=float) for c, n in zip(trust_columns, active) if n in names])
+            conf = np.column_stack([rest[c].to_numpy(dtype=float) for c, n in zip(conf_columns, active) if n in names])
+            law = restricted_law(pipe.fusion, names)
             tail = np.clip(law.tail_probability(trust), 1e-4, 1.0)
             evidence = -np.log(tail) * conf  # non-negative: bigger = more anomalous
             labels_in_sample = positive[pick]

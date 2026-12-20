@@ -98,7 +98,7 @@
 
 ---
 
-## 四、给下一个 AI 的 8 条硬约束与踩坑经验（务必遵守！）
+## 四、给下一个 AI 的 9 条硬约束与踩坑经验（务必遵守！）
 
 1. **防泄露铁律不可破**：绝不在模型特征中引入任何 `eval_*`、`decoy` 字符串特判、作弊关键词（`wikileaks/dropbox/job/keylogging`）或心理表 `psychometric.csv`；每次改代码必须跑通 `.venv\Scripts\python.exe -m pytest tests -q`（42/42 项）。
 2. **评测主指标绝不能退回只看 ROC-AUC**：在 `0.258%` 极端稀疏下，必须以 **`PR-AUC`、`R@0.1%`、`R@1%`、冷启动 `Unseen FPR`、`ITAdmin` 运维误拦、`BTCE Pre-Exfil`** 为核心优化目标（`ISFL-AE` 已实证 `ROC-AUC 0.9356` 但 `PR 0.1677 / R@0.1% 2.67%` 的高 AUC 幻觉）。
@@ -111,7 +111,8 @@
 5. **Colab 12.7 GB RAM 卫生**：保存 `TrustPipeline` 前必须置空 `_ctx_scored`、`_ctx_frame` 和 `m3._fitted_frame/_fitted_cache`；在大步之间显式 `del` + `gc.collect()` + `torch.cuda.empty_cache()`。
 6. **跨平台兼容性**：本地为 Windows PowerShell 5.1（命令分隔用 `;` 而非 `&&`，Python 环境在 `.venv\Scripts\python.exe`），云端为 Ubuntu Linux（严禁顶层 `import ctypes.wintypes`）。
 7. **本地修改 → 300 人冒烟通过 → 推 GitHub → Colab T4 全量实跑**：永远先用 `configs/mvp_local_cpu.yaml` + `pytest` 本地验通，再上 Colab，避免浪费 T4 额度。
-8. **L0–L2 工业时序评测避坑铁律（新增 · 严禁 PA 刷分）**：在 `HAI 23.05` / `SWaT` / `ICS-Flow` 上训练与评估 L0–L2 模型时，**严禁沿用老论文水数据的 Point-Adjustment (PA) 虚高评估**，必须沿用与 L3–L5 主系统一脉相承的**严格时间因果切分 + 极低误报率（`< 1%` FPR、`PR-AUC`、`R@0.1%/1%`）+ 无水分区间级指标 `eTaPR`**。
+8. **L0–L2 工业时序评测避坑铁律（严禁 PA 刷分）**：在 `HAI 23.05` / `SWaT` / `ICS-Flow` 上训练与评估 L0–L2 模型时，**严禁沿用老论文水数据的 Point-Adjustment (PA) 虚高评估**，必须沿用与 L3–L5 主系统一脉相承的**严格时间因果切分 + 极低误报率（`< 1%` FPR、`PR-AUC`、`R@0.1%/1%`）+ 无水分区间级指标 `eTaPR`**。
+9. **发表主战场与数据集优先级铁律（新增 · 绝不为 SPEDIA 牺牲 CERT 上限）**：L3–L5 面向 IEEE TIFS / TDSC 顶刊发表的**核心主战场为 `CERT r5.2`（2,000 人、`0.258%`）+ `CERT r6.2`（4,000 人仅 5 内鬼、`0.125%` 极端稀疏）双版本做到同口径全面断层领先**；**`SPEDIA` 明确降级定位为跨平台真实红蓝对抗“加分项 / 补充实验”**。后续所有 L3–L5 算法升级（`M5-DIF`、贝叶斯收缩等）**严禁为了迎合 SPEDIA 零样本表现而束缚或阉割 CERT r5.2 / r6.2 的特征表达与模型上限**，对 SPEDIA 仅守工程底线：**代码兼容零报错、单测全通过、无灾难性退化即可**（真实工业非合成数据主证由阶段二 L0–L2 的 `HAI 23.05` 承担）。
 
 ---
 
@@ -151,7 +152,7 @@
 ### 模板 A：开启阶段二 · 普渡 L0–L2（`HAI 23.05`）+ IT/OT 全栈联动
 ```text
 请你先阅读项目根目录下的 HANDOVER_PHASE1_MVP.md、MVP_REPORT.md 和 literature_analysis_matrix.md，快速掌握我们 T01 零信任工业数据安全引擎阶段一（L3–L5 域 V1.5.1-Full + 5 大顶会基线同口径封板）的全部代码结构、实测成绩与工程红线。
-请严格遵守 HANDOVER_PHASE1_MVP.md 第四节的全部 8 条约束（特别是第 8 条：L0–L2 严禁使用 Point-Adjustment (PA) 刷分，必须坚持严格时间因果切分 + < 1% FPR / PR-AUC / eTaPR 评测）。
+请严格遵守 HANDOVER_PHASE1_MVP.md 第四节的全部 9 条约束（特别是第 8 条：L0–L2 严禁使用 Point-Adjustment (PA) 刷分，必须坚持严格时间因果切分 + < 1% FPR / PR-AUC / eTaPR 评测；第 9 条：L3–L5 主战场为 CERT r5.2 + r6.2，SPEDIA 仅作加分项不反制主模型上限）。
 我们现在正式进入阶段二，目标是用 HAI 23.05（后续按需可扩展 ICS-Flow / SWaT 补强工业总线协议双源）单独训练一个轻量无监督 L0–L2 多工段物理一致性模型，并与现有 L3–L5 引擎按 SA-ZT 不断产原则拼成完整普渡 L0–L5 全栈联动系统（IT→DMZ→OT 杀伤链阻断）。请先给出数据接入、轻量模型选型、无 PA 评测口径与跨层联动设计方案，确认后再动手。
 ```
 

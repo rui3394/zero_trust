@@ -1,9 +1,11 @@
-"""Single-request online path: five models -> hard gates -> fusion -> SA-ZT, with no pandas on the hot path.
+"""Single-request online path: every channel -> hard gates -> fusion -> SA-ZT, with no pandas on the hot path.
 
 Every request is scored by the same model code as the batch evaluation (`score_columns` receives
 one-element arrays, and M3 runs exact O(W) incremental 2-layer causal graph aggregation + one GRU
 cell step from cached Layer-1 buffers), so `OnlineScorer.submit` and `TrustPipeline.score` agree
-up to floating-point accumulation (`< 1e-6`) while avoiding full-window recomputation.
+up to floating-point accumulation (`< 1e-6`) while avoiding full-window recomputation. M3's
+empirical-Bayes shrinkage and the second-order joint channel go through the very same vectorized
+functions as the batch path, applied to one row.
 """
 
 from __future__ import annotations
@@ -16,17 +18,15 @@ import pandas as pd
 import torch
 import torch.nn.functional as F
 
-from zt_engine.engine.fusion import FusedTrustResult
+from zt_engine.engine.fusion import EXTENDED_MODEL_ORDER, FusedTrustResult
 from zt_engine.engine.gates import hard_gate_for_row
 from zt_engine.engine.policy_sazt import SAZTPolicyEngine
 from zt_engine.engine.session_risk import timestamp_to_seconds
 from zt_engine.models.features import ROLE_INDEX
-from zt_engine.models.m3_behavior import DEVIATION_WEIGHT, HEAD_WEIGHTS, UNSEEN_ACTION_CONFIDENCE
+from zt_engine.models.m3_behavior import DEVIATION_WEIGHT, UNSEEN_ACTION_CONFIDENCE
 
 MODEL_NAMES: tuple[str, ...] = ("m1_identity", "m2_device", "m3_behavior", "m4_permission", "m5_context")
-_CONTEXT_HEAD_WEIGHTS = HEAD_WEIGHTS.copy()
-_CONTEXT_HEAD_WEIGHTS[0] = 0.0
-_CONTEXT_HEAD_WEIGHTS = _CONTEXT_HEAD_WEIGHTS / _CONTEXT_HEAD_WEIGHTS.sum()
+EXTENDED_MODEL_NAMES: tuple[str, ...] = EXTENDED_MODEL_ORDER  # + the second-order joint channel
 
 
 def _bce_scalar(z: float, target: bool) -> float:
@@ -84,6 +84,9 @@ class OnlineScorer:
     def __init__(self, pipeline: Any) -> None:
         self.pipe = pipeline
         self.m3 = pipeline.models["m3_behavior"]
+        # The second-order joint channel is scored right after M3, from M3's causal state.
+        self.m6 = pipeline.models.get("m6_joint") if "m6_joint" in getattr(pipeline, "active_models", MODEL_NAMES) else None
+        self._names = EXTENDED_MODEL_NAMES if self.m6 is not None else MODEL_NAMES
         self.policy: SAZTPolicyEngine = pipeline.policy
         self.states: dict[str, _SubjectState] = {}
         self._session_state: dict[tuple[str, str], Any] = {}
@@ -104,7 +107,6 @@ class OnlineScorer:
             self._prototypes = F.normalize(net.prototypes, dim=-1)
             init_logits = net.initial_logits(1)
             self._init_logits = {name: head[0, 0] for name, head in init_logits.items()}
-        self._ref_nll_inv = 1.0 / np.maximum(self.m3.ref_nll, 1e-6)
         self._cat_buf = torch.empty((6,), dtype=torch.long, device=self._device)
         self._num_buf = torch.empty((8,), dtype=torch.float32, device=self._device)
 
@@ -222,17 +224,21 @@ class OnlineScorer:
 
         nll = np.array([act_nll, host_nll, sens_nll, exfil_nll, off_nll], dtype=np.float64)
         self.last = {"nll": nll, "dev": dev, "depth": depth, "unseen": action is None}
-        ratios = nll * self._ref_nll_inv
-        weights = _CONTEXT_HEAD_WEIGHTS if action is None else HEAD_WEIGHTS
-        risk = float(np.dot(weights, ratios))
-        dev_ratio = dev / max(m3.ref_dev.get(role_str, 1.0), 1e-6)
-        trust = math.exp(-(0.9 * risk + DEVIATION_WEIGHT * max(dev_ratio, 0.0)))
+        # Same vectorized formula as the batch scorer (`risk_terms`), on one row: role ratios or,
+        # for a profiled user, the Z-space empirical-Bayes shrinkage toward the user's reference.
+        state_vec = vector.float().cpu().numpy()  # (hidden_dim,) float32, L2-normalized, causal
+        risk, dev_ratio = m3.risk_terms(
+            nll[None, :], np.array([dev]), state_vec[None, :], np.array([action is None]),
+            np.array([role_str], dtype=object), np.array([subject], dtype=object),
+        )
+        trust = math.exp(-(0.9 * float(risk[0]) + DEVIATION_WEIGHT * max(float(dev_ratio[0]), 0.0)))
         confidence = min(1.0, max(0.0, 0.3 + 0.7 * math.sqrt(depth / 10.0)))
         if action is None:
             confidence *= UNSEEN_ACTION_CONFIDENCE
         return {
             "trust": trust, "confidence": confidence, "gate": False,
             "reasons": ["m3_unseen_action_class_context_heads_only"] if action is None else [],
+            "state_vec": state_vec,
         }
 
     # ------------------------------------------------------------------ full request
@@ -240,11 +246,14 @@ class OnlineScorer:
         """Score one event. `learn=False` scores it without advancing the subject's M3 state."""
         self.calls += 1
         event = {key: (value.item() if hasattr(value, "item") and not isinstance(value, str) else value) for key, value in dict(row).items()}
-        scores = {name: self.pipe.models[name].score_row(event) for name in MODEL_NAMES if name != "m3_behavior"}
+        names = self._names
+        scores = {name: self.pipe.models[name].score_row(event) for name in names if name not in ("m3_behavior", "m6_joint")}
         m3 = self._m3(str(event.get("subject_id", "")), event, learn=learn)
         scores["m3_behavior"] = m3
-        trust = np.array([[scores[name]["trust"] if name == "m3_behavior" else float(scores[name].trust[0]) for name in MODEL_NAMES]])
-        confidence = np.array([[scores[name]["confidence"] if name == "m3_behavior" else float(scores[name].confidence[0]) for name in MODEL_NAMES]])
+        if self.m6 is not None:
+            scores["m6_joint"] = self.m6.score_row(event, m3_state=m3["state_vec"])
+        trust = np.array([[scores[name]["trust"] if name == "m3_behavior" else float(scores[name].trust[0]) for name in names]])
+        confidence = np.array([[scores[name]["confidence"] if name == "m3_behavior" else float(scores[name].confidence[0]) for name in names]])
         gates = {
             "m1_identity": bool(scores["m1_identity"].hard_gate[0]),
             "m2_device": bool(scores["m2_device"].hard_gate[0]),
@@ -265,6 +274,8 @@ class OnlineScorer:
                 ungated,
                 bool(reason),
                 learn=learn,
+                is_off_hours=bool(event.get("is_off_hours", False)),
+                is_sup_host=bool(event.get("is_sup_host", False)),
             )
         else:
             session_trust = ungated
@@ -272,7 +283,7 @@ class OnlineScorer:
 
         result = FusedTrustResult(
             fused, 0.0, bool(reason), reason or None,
-            {name: round(float(trust[0, i]), 6) for i, name in enumerate(MODEL_NAMES)},
+            {name: round(float(trust[0, i]), 6) for i, name in enumerate(names)},
         )
         action = self.policy.evaluate(result, event, engine_timeout=engine_timeout)
         return {
@@ -282,7 +293,7 @@ class OnlineScorer:
                     float(confidence[0, i]),
                     list(scores[name].reasons[0]) if name != "m3_behavior" else list(scores[name]["reasons"]),
                 )
-                for i, name in enumerate(MODEL_NAMES)
+                for i, name in enumerate(names)
             },
             "fused": result,
             "action": action,

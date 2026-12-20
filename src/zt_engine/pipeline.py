@@ -24,7 +24,15 @@ from zt_engine.data.splits import (
     make_strict_temporal_split,
     select_unseen_users,
 )
-from zt_engine.engine.fusion import MODEL_ORDER, TailRiskFusion, fuse_frame_scores
+from zt_engine.engine.fusion import (
+    DEFAULT_CORROBORATED_CHANNELS,
+    DEFAULT_CORROBORATION_P_THRESHOLD,
+    DEFAULT_WEIGHTS,
+    EXTENDED_MODEL_ORDER,
+    MODEL_ORDER,
+    TailRiskFusion,
+    fuse_frame_scores,
+)
 from zt_engine.engine.gates import (
     ALL_HARD_GATES,
     GATE_CRITICAL_DEVICE,
@@ -51,10 +59,28 @@ from zt_engine.models.m1_identity import IdentityTrustModel
 from zt_engine.models.m2_device import DeviceTrustModel
 from zt_engine.models.m3_behavior import M3TrainData, BehaviorTrustModel
 from zt_engine.models.m4_permission import PermissionMatchModel
-from zt_engine.models.m5_context import ContextTrustModel
+from zt_engine.models.m5_context import (
+    DEFAULT_USER_SHIFT_PRIOR,
+    IF_MAX_SAMPLES_PER_TREE,
+    IF_TAIL_SLOPE,
+    IF_TAIL_START,
+    ContextTrustModel,
+)
+from zt_engine.models.m6_joint import DEFAULT_MAX_SAMPLES as M6_DEFAULT_MAX_SAMPLES
+from zt_engine.models.m6_joint import (
+    DEFAULT_PROJ_GROUPS,
+    DEFAULT_RAW_TREES,
+    DEFAULT_TREES_PER_PROJ,
+    STATE_GRID,
+    JointIsolationModel,
+)
 
+# The five first-order channels (kept for every five-channel caller) ...
 TRUST_COLUMNS = tuple(f"trust_{m.split('_')[0]}" for m in MODEL_ORDER)
 CONF_COLUMNS = tuple(f"conf_{m.split('_')[0]}" for m in MODEL_ORDER)
+# ... and the six-channel layout (the second-order joint channel is always scored after M3).
+EXTENDED_TRUST_COLUMNS = tuple(f"trust_{m.split('_')[0]}" for m in EXTENDED_MODEL_ORDER)
+EXTENDED_CONF_COLUMNS = tuple(f"conf_{m.split('_')[0]}" for m in EXTENDED_MODEL_ORDER)
 BLOCKING = frozenset({DecisionAction.BLOCK})
 CONTEXT_COLUMNS = CONTEXT_OUTPUT_COLUMNS  # columns produced by the causal context stage
 
@@ -133,12 +159,19 @@ def prepare_cert(df: pd.DataFrame, config: dict[str, Any], *, topology_source: p
 
 
 class TrustPipeline:
-    """Five decoupled models + hard gates + fusion + SA-ZT policy, fitted on the train split only."""
+    """Decoupled trust models + hard gates + fusion + SA-ZT policy, fitted on the train split only.
+
+    Five first-order models (`MODEL_ORDER`) by default since V1.0, plus - when `models.m6_joint` is
+    enabled (the default) - the second-order joint channel `m6_joint`, which is scored after M3
+    because it reads M3's causal hidden state. Every helper reads `active_models`, so the same code
+    serves the five-channel and the six-channel layout.
+    """
 
     def __init__(self, config: dict[str, Any]) -> None:
         self.config = config
         self.seed = int(config["project"].get("seed", 42))
-        m3_cfg = config.get("models", {}).get("m3_behavior", {})
+        model_cfg = config.get("models", {})
+        m3_cfg, m5_cfg, m6_cfg = model_cfg.get("m3_behavior", {}), model_cfg.get("m5_context", {}), model_cfg.get("m6_joint", {})
         self.models: dict[str, Any] = {
             "m1_identity": IdentityTrustModel(),
             "m2_device": DeviceTrustModel(),
@@ -148,25 +181,60 @@ class TrustPipeline:
                 window_size=int(m3_cfg.get("window_size", 50)),
                 hidden_dim=int(m3_cfg.get("hidden_dim", 32)),
                 device=str(config["project"].get("device", "auto")),
+                bayesian_shrinkage=m3_cfg.get("bayesian_shrinkage"),
             ),
             "m4_permission": PermissionMatchModel(),
-            "m5_context": ContextTrustModel(seed=self.seed),
+            "m5_context": ContextTrustModel(
+                seed=self.seed,
+                max_samples=int(m5_cfg.get("max_samples", IF_MAX_SAMPLES_PER_TREE)),
+                user_shift_prior=float(m5_cfg.get("user_shift_prior", DEFAULT_USER_SHIFT_PRIOR)),
+                tail_start=float(m5_cfg.get("tail_start", IF_TAIL_START)),
+                tail_slope=float(m5_cfg.get("tail_slope", IF_TAIL_SLOPE)),
+            ),
         }
+        # Second-order joint channel: off (`enabled: false`) restores the exact five-channel system.
+        self.m6_enabled = bool(m6_cfg.get("enabled", True))
+        if self.m6_enabled:
+            self.models["m6_joint"] = JointIsolationModel(
+                seed=self.seed,
+                use_random_proj=bool(m6_cfg.get("use_random_proj", False)),
+                n_raw_trees=int(m6_cfg.get("n_raw_trees", DEFAULT_RAW_TREES)),
+                n_proj_groups=int(m6_cfg.get("n_proj_groups", DEFAULT_PROJ_GROUPS)),
+                trees_per_proj=int(m6_cfg.get("trees_per_proj", DEFAULT_TREES_PER_PROJ)),
+                max_samples=int(m6_cfg.get("max_samples", M6_DEFAULT_MAX_SAMPLES)),
+                state_grid=float(m6_cfg.get("state_grid", STATE_GRID)),
+            )
+        self.active_models: tuple[str, ...] = EXTENDED_MODEL_ORDER if self.m6_enabled else MODEL_ORDER
+        self.trust_columns = tuple(f"trust_{m.split('_')[0]}" for m in self.active_models)
+        self.conf_columns = tuple(f"conf_{m.split('_')[0]}" for m in self.active_models)
         training = config.get("training", {})
         self.purge_train_malicious = set_purge_train_malicious(training.get("purge_train_malicious", False))
-        self.own_host_readonly_step_up = bool(config.get("policy", {}).get("own_host_readonly_step_up", True))
-        self.policy = SAZTPolicyEngine(own_host_readonly_step_up=self.own_host_readonly_step_up)
+        policy_cfg = config.get("policy", {})
+        self.own_host_readonly_step_up = bool(policy_cfg.get("own_host_readonly_step_up", True))
+        self.inactive_offhours_usb_no_step_up = bool(policy_cfg.get("inactive_offhours_usb_no_step_up", True))
+        self.policy = SAZTPolicyEngine(
+            own_host_readonly_step_up=self.own_host_readonly_step_up,
+            inactive_offhours_usb_no_step_up=self.inactive_offhours_usb_no_step_up,
+        )
         self.enabled_gates: tuple[str, ...] = ALL_HARD_GATES
         self.disabled_gates: dict[str, float] = {}
         self.gate_val_rates: dict[str, float] = {}
         self.thresholds: dict[str, float] = {}
         fusion_cfg = config.get("fusion", {})
-        self.fusion = TailRiskFusion(
-            tail_mass=float(fusion_cfg.get("tail_mass", 0.01)),
-            salience_beta=float(fusion_cfg.get("salience_beta", 0.5)),
-            fixed_mode=fusion_cfg.get("mode"),
-            seed=self.seed,
-        )
+        self._fusion_kwargs: dict[str, Any] = {
+            "tail_mass": float(fusion_cfg.get("tail_mass", 0.01)),
+            "salience_beta": float(fusion_cfg.get("salience_beta", 0.5)),
+            "fixed_mode": fusion_cfg.get("mode"),
+            "seed": self.seed,
+            "names": self.active_models,
+            "corroborated_channels": tuple(fusion_cfg.get("corroborated_channels", DEFAULT_CORROBORATED_CHANNELS)),
+            "corroboration_p_threshold": float(
+                fusion_cfg.get("corroboration_p", m6_cfg.get("corroboration_p", DEFAULT_CORROBORATION_P_THRESHOLD))
+            ),
+        }
+        if self.m6_enabled:
+            self._fusion_kwargs["weights"] = {"m6_joint": float(m6_cfg.get("weight", DEFAULT_WEIGHTS["m6_joint"]))}
+        self.fusion = TailRiskFusion(**self._fusion_kwargs)
         sess_cfg = config.get("session_risk", {})
         self.session_risk = SessionRiskAccumulator(
             enabled=bool(sess_cfg.get("enabled", True)),
@@ -174,6 +242,7 @@ class TrustPipeline:
             carry_weight=float(sess_cfg.get("carry_weight", 0.50)),
             reset_gap_sec=float(sess_cfg.get("reset_gap_sec", 14400.0)),
             mild_fpr=float(sess_cfg.get("mild_fpr", 0.05)),
+            logoff_residual=bool(sess_cfg.get("logoff_residual_carry", True)),
         )
         self._ctx_scored: pd.DataFrame | None = None
         self._ctx_frame: pd.DataFrame | None = None  # the scored stream (independent of M3.fit)
@@ -191,7 +260,8 @@ class TrustPipeline:
         # Strictly the train partition: with the non-causal ablation switch a window spanning the
         # 10/31-11/01 boundary would otherwise pull validation steps into the training loss.
         train = prepared.splits.train.reset_index(drop=True)
-        self.models["m3_behavior"].fit(
+        m3 = self.models["m3_behavior"]
+        m3.fit(
             M3TrainData(
                 df=train,
                 loss_mask=prepared.loss_mask[prepared.splits.train.index.to_numpy()] if self.purge_train_malicious
@@ -204,12 +274,19 @@ class TrustPipeline:
             steps_per_epoch=int(m3_cfg.get("steps_per_epoch", 60)),
             samples_per_epoch=m3_cfg.get("samples_per_epoch"),
         )
+        if self.m6_enabled:
+            # The joint channel learns from M3's strictly causal train states: same train frame,
+            # so this is a cache hit (no second pass over the train partition).
+            train_states = m3.score_frame(train).extras["state_vec"]
+            self.models["m6_joint"].fit(train, state_vec=train_states)
+            del train_states
         self._ctx_frame, self._ctx_scored = prepared.ctx, None
         val_scored = self.score_trust(prepared.splits.val, reuse_ctx=True)
         self._calibrate(val_scored)
         # Release cached training frame/arrays once fit + reference calibration have completed.
-        self.models["m3_behavior"]._fitted_frame = None
-        self.models["m3_behavior"]._fitted_cache = None
+        m3._fitted_frame = None
+        m3._fitted_cache = None
+        gc.collect()
         self.fit_seconds = time.perf_counter() - started
         return self
 
@@ -232,17 +309,12 @@ class TrustPipeline:
         self.enabled_gates = tuple(enabled)
         # Fusion law: calibrated on the benign validation tails; the labels only decide between
         # the product law and the non-negative log-odds law (never more than one weight per model).
-        self.fusion = TailRiskFusion(
-            tail_mass=self.fusion.tail_mass,
-            salience_beta=self.fusion.salience_beta,
-            fixed_mode=self.fusion.fixed_mode,
-            seed=self.seed,
-        ).fit(
-            self._model_matrix(val, TRUST_COLUMNS), self._model_matrix(val, CONF_COLUMNS), benign,
+        self.fusion = TailRiskFusion(**self._fusion_kwargs).fit(
+            self._model_matrix(val, self.trust_columns), self._model_matrix(val, self.conf_columns), benign,
             val["eval_is_malicious_event"].to_numpy(dtype=bool),  # same positives as the evaluation
         )
         # U2: calibrate mild excess threshold strictly on benign validation ungated risks (unsupervised).
-        ungated_val = self._fuse_law(self._model_matrix(val, TRUST_COLUMNS), self._model_matrix(val, CONF_COLUMNS))
+        ungated_val = self._fuse_law(self._model_matrix(val, self.trust_columns), self._model_matrix(val, self.conf_columns))
         self.session_risk.fit((1.0 - ungated_val)[benign])
         # The stream was scored before the fusion & session laws existed: re-fuse it causally.
         if self._ctx_scored is not None:
@@ -271,6 +343,7 @@ class TrustPipeline:
             step_up_trust=1.0 - self.thresholds["step_up"],
             mask_trust=1.0 - self.thresholds["mask"],
             own_host_readonly_step_up=self.own_host_readonly_step_up,
+            inactive_offhours_usb_no_step_up=self.inactive_offhours_usb_no_step_up,
         )
 
     # ------------------------------------------------------------------ scoring
@@ -292,6 +365,14 @@ class TrustPipeline:
                 reasons=[[] for _ in range(len(scored))],
                 extras=extras,
             )
+        # The second-order channel is present only in a six-channel scored frame.
+        if "trust_m6" in scored:
+            out["m6_joint"] = FrameScores(
+                trust=scored["trust_m6"].to_numpy(),
+                confidence=scored["conf_m6"].to_numpy(),
+                hard_gate=scored["gate_m6"].to_numpy(dtype=bool),
+                reasons=[[] for _ in range(len(scored))],
+            )
         return out
 
     def score_trust(self, df: pd.DataFrame, *, reuse_ctx: bool = False) -> pd.DataFrame:
@@ -309,24 +390,31 @@ class TrustPipeline:
     def _score(self, df: pd.DataFrame) -> pd.DataFrame:
         scored = df.copy()
         frame_scores: dict[str, Any] = {}
-        for name, col in zip(MODEL_ORDER, TRUST_COLUMNS):
-            short = col[6:]
-            scores = self.models[name].score_frame(df)
+        for name in self.active_models:
+            short = name.split("_")[0]
+            if name == "m6_joint":
+                # Second-order channel: reads M3's strictly causal state of these very rows.
+                scores = self.models[name].score_frame(df, {"state_vec": frame_scores["m3_behavior"].extras["state_vec"]})
+            else:
+                scores = self.models[name].score_frame(df)
             frame_scores[name] = scores
-            scored[col] = scores.trust
+            scored[f"trust_{short}"] = scores.trust
             scored[f"conf_{short}"] = scores.confidence
             scored[f"gate_{short}"] = scores.hard_gate
             if name == "m3_behavior":
                 scored["m3_nll_ratio"] = scores.extras["nll_ratio"]
             elif name == "m2_device" and "extreme_usb_surge" in scores.extras:
                 scored["gate_m2_usb_surge"] = scores.extras["extreme_usb_surge"]
+        # RAM hygiene: the `(n, hidden_dim)` causal state vectors were only needed to score M6.
+        for scores in frame_scores.values():
+            scores.extras.pop("state_vec", None)
         return self._refuse(scored, frame_scores)
 
     def _refuse(self, scored: pd.DataFrame, frame_scores: dict[str, Any] | None = None) -> pd.DataFrame:
         """(Re)apply hard gates + fusion + causal U2 session risk on a scored frame."""
         frame_scores = frame_scores if frame_scores is not None else self._frame_scores(scored)
         gates = compute_hard_gates(scored, frame_scores, enabled=self.enabled_gates)
-        ungated = self._fuse_law(self._model_matrix(scored, TRUST_COLUMNS), self._model_matrix(scored, CONF_COLUMNS))
+        ungated = self._fuse_law(self._model_matrix(scored, self.trust_columns), self._model_matrix(scored, self.conf_columns))
         session_trust = self.session_risk.apply_frame(scored, ungated, gates.mask)
         scored["hard_gated"] = gates.mask
         scored["gate_reason"] = gates.reason
@@ -352,10 +440,10 @@ class TrustPipeline:
         if self.fusion.is_fitted:
             return self.fusion.fuse(trust, confidence)
         return fuse_frame_scores({name: FrameScores(trust[:, i], confidence[:, i], np.zeros(len(trust), dtype=bool), [])
-                                  for i, name in enumerate(MODEL_ORDER)})["trust_fused"]
+                                  for i, name in enumerate(self.active_models)})["trust_fused"]
 
     def _fuse_trust(self, scored: pd.DataFrame, gate_mask: np.ndarray) -> np.ndarray:
-        return np.where(gate_mask, 0.0, self._fuse_law(self._model_matrix(scored, TRUST_COLUMNS), self._model_matrix(scored, CONF_COLUMNS)))
+        return np.where(gate_mask, 0.0, self._fuse_law(self._model_matrix(scored, self.trust_columns), self._model_matrix(scored, self.conf_columns)))
 
     def decide(self, scored: pd.DataFrame, *, guard: bool | None = None) -> np.ndarray:
         """Policy decisions; `guard=False` evaluates the pure-threshold policy (SA-ZT guard off)."""
@@ -393,24 +481,26 @@ class TrustPipeline:
         *,
         engine_timeout: bool = False,
     ) -> dict[str, Any]:
-        """One request: five `ModelScore`s -> hard gates -> fusion -> SA-ZT action.
+        """One request: every `ModelScore` -> hard gates -> fusion -> SA-ZT action.
 
         `history` holds the subject's earlier events (already context-injected) so M3 scores the
-        request causally from its own past only.
+        request causally from its own past only; the joint channel then reads that causal state.
         """
         from zt_engine.engine.fusion import fuse_model_scores
         from zt_engine.models.base import ModelScore
 
         row = event_row.reset_index(drop=True)
         frame_scores = {
-            name: self.models[name].score_frame(row) for name in MODEL_ORDER if name != "m3_behavior"
+            name: self.models[name].score_frame(row) for name in self.active_models if name not in ("m3_behavior", "m6_joint")
         }
         frame_scores["m3_behavior"] = self.models["m3_behavior"].score_frame(row, {"history": history})
+        if self.m6_enabled:
+            frame_scores["m6_joint"] = self.models["m6_joint"].score_frame(row, {"state_vec": frame_scores["m3_behavior"].extras["state_vec"]})
         gates = compute_hard_gates(row, frame_scores, enabled=self.enabled_gates)
-        gate_flags = {name: bool(frame_scores[name].hard_gate[0]) for name in MODEL_ORDER}
+        gate_flags = {name: bool(frame_scores[name].hard_gate[0]) for name in self.active_models}
         fused_result = fuse_model_scores(
             {name: ModelScore(float(frame_scores[name].trust[0]), float(frame_scores[name].confidence[0]),
-                              list(frame_scores[name].reasons[0]), name) for name in MODEL_ORDER},
+                              list(frame_scores[name].reasons[0]), name) for name in self.active_models},
             hard_gate_flags=gate_flags,
             fusion=self.fusion,
         )
@@ -419,7 +509,7 @@ class TrustPipeline:
         event = {col: (row[col].iloc[0].item() if hasattr(row[col].iloc[0], "item") else row[col].iloc[0]) for col in row.columns}
         action = self.policy.evaluate(fused_result, event, engine_timeout=engine_timeout)
         return {
-            "model_scores": {name: (float(frame_scores[name].trust[0]), float(frame_scores[name].confidence[0]), list(frame_scores[name].reasons[0])) for name in MODEL_ORDER},
+            "model_scores": {name: (float(frame_scores[name].trust[0]), float(frame_scores[name].confidence[0]), list(frame_scores[name].reasons[0])) for name in self.active_models},
             "fused": fused_result,
             "action": action,
             "event": event,
@@ -432,6 +522,7 @@ class TrustPipeline:
         cache, self._ctx_scored = self._ctx_scored, None
         ctx_frame, self._ctx_frame = self._ctx_frame, None
         m3 = self.models["m3_behavior"]
+        # M3's fitted-frame cache (per-event NLL / state vectors) is rebuilt on demand, never stored.
         fitted_frame, m3._fitted_frame = m3._fitted_frame, None
         fitted_cache, m3._fitted_cache = m3._fitted_cache, None
         try:
@@ -448,6 +539,14 @@ class TrustPipeline:
         pipe._ctx_frame = None
         m3 = pipe.models["m3_behavior"]
         m3._fitted_cache = None
+        if not hasattr(pipe, "active_models"):  # a checkpoint from before the joint channel existed
+            pipe.m6_enabled, pipe.active_models = False, MODEL_ORDER
+            pipe.trust_columns, pipe.conf_columns = TRUST_COLUMNS, CONF_COLUMNS
+            pipe.inactive_offhours_usb_no_step_up = False
+            pipe._fusion_kwargs = {
+                "tail_mass": pipe.fusion.tail_mass, "salience_beta": pipe.fusion.salience_beta, "fixed_mode": pipe.fusion.fixed_mode,
+                "seed": pipe.seed, "names": MODEL_ORDER, "corroborated_channels": (), "corroboration_p_threshold": pipe.fusion.corroboration_p_threshold,
+            }
         if m3.net is not None:
             m3.device = next(m3.net.parameters()).device
         return pipe
@@ -552,6 +651,8 @@ def module_ablation(scored: pd.DataFrame) -> dict[str, Any]:
     """Table A: each decoupled model alone, the fusion without gates, the gates alone, the full system."""
     y = scored["eval_is_malicious_event"].to_numpy(dtype=bool)
     systems = {name: 1.0 - scored[col].to_numpy() for name, col in zip(MODEL_ORDER, TRUST_COLUMNS)}
+    if "trust_m6" in scored:  # the second-order joint channel exists only in a six-channel scored frame
+        systems["m6_joint"] = 1.0 - scored["trust_m6"].to_numpy()
     systems["Fusion_noGate"] = 1.0 - scored["trust_ungated"].to_numpy()
     systems["HardGates_only"] = scored["hard_gated"].to_numpy(dtype=float)
     systems["Full_System"] = scored["risk_rank"].to_numpy()
@@ -572,17 +673,24 @@ def decoy_subset_ablation(scored: pd.DataFrame) -> dict[str, Any]:
 
 
 def spedia_without_m2(scored: pd.DataFrame, enabled_gates: tuple[str, ...], fusion: TailRiskFusion | None = None) -> dict[str, Any]:
-    """Table C: zero Wazuh input (M1+M3+M4+M5, critical-device gate off) on labels that are not
-    defined by the Wazuh level. Positives = label & ~`_simulation`, negatives = `_simulation` rows."""
+    """Table C: zero Wazuh / peripheral input (M1+M3+M4+M5, critical-device gate off) on labels that are
+    not defined by the Wazuh level. Positives = label & ~`_simulation`, negatives = `_simulation` rows.
+
+    The second-order joint channel reads `usb_mounted` too, so a six-channel frame drops it with M2.
+    """
     frame_scores = TrustPipeline._frame_scores(scored)
-    frame_scores.pop("m2_device")
+    for name in ("m2_device", "m6_joint"):
+        frame_scores.pop(name, None)
     gated = compute_hard_gates(
         scored, frame_scores, enabled=tuple(g for g in enabled_gates if g not in (GATE_CRITICAL_DEVICE, GATE_EXTREME_USB_SURGE))
     ).mask
     names = [name for name in MODEL_ORDER if name != "m2_device"]
     trust = TrustPipeline._model_matrix(scored, tuple(f"trust_{n.split('_')[0]}" for n in names))
     conf = TrustPipeline._model_matrix(scored, tuple(f"conf_{n.split('_')[0]}" for n in names))
-    ungated = fusion.fuse(trust, conf) if fusion is not None and fusion.is_fitted else fuse_frame_scores(frame_scores)["trust_fused"]
+    fitted = fusion is not None and fusion.is_fitted
+    if fitted and tuple(names) != fusion.names:  # a six-channel law: refitted without the joint channel
+        fusion = fusion.without(*(m for m in fusion.names if m not in names))
+    ungated = fusion.fuse(trust, conf) if fitted else fuse_frame_scores(frame_scores)["trust_fused"]
     fused = np.where(gated, 0.0, ungated)
     risks = {
         "without_m2": np.where(gated, 1.0 + (1.0 - ungated), 1.0 - fused),
@@ -689,7 +797,7 @@ def evaluate_zero_shot(pipe: TrustPipeline, spedia_scored: pd.DataFrame) -> dict
 
     return {
         "transfer_settings": transfer_settings(pipe, scored),
-        "ablation_c_without_m2": spedia_without_m2(scored, pipe.enabled_gates, pipe.fusion.without("m2_device")),
+        "ablation_c_without_m2": spedia_without_m2(scored, pipe.enabled_gates, pipe.fusion.without(*zero_peripheral_channels(pipe))),
         "note": "Zero-shot: no SPEDIA labels or events used for fitting; models come from CERT train only.",
         "events": int(len(scored)),
         "protocol_a_high_confidence": {
@@ -766,13 +874,19 @@ def evaluate_zero_shot(pipe: TrustPipeline, spedia_scored: pd.DataFrame) -> dict
 
 
 def online_consistency(verdicts: dict[Any, dict[str, Any]], batch: pd.DataFrame) -> dict[str, float]:
-    """Max |online - batch| difference over `verdicts` {row label: online verdict} for every model."""
-    from zt_engine.online import MODEL_NAMES
+    """Max |online - batch| difference over `verdicts` {row label: online verdict} for every model.
 
-    diff = {name: 0.0 for name in (*MODEL_NAMES, "fused")}
+    The channels are taken from the verdicts themselves, so a six-channel run reports the joint
+    channel next to the five first-order ones and `fused`.
+    """
+    from zt_engine.engine.fusion import EXTENDED_MODEL_ORDER
+
+    first = next(iter(verdicts.values()))
+    names = tuple(name for name in EXTENDED_MODEL_ORDER if name in first["model_scores"])
+    diff = {name: 0.0 for name in (*names, "fused")}
     decisions = 0
     for label, verdict in verdicts.items():
-        for i, name in enumerate(MODEL_NAMES):
+        for name in names:
             diff[name] = max(diff[name], abs(verdict["model_scores"][name][0] - float(batch.at[label, f"trust_{name.split('_')[0]}"])))
         diff["fused"] = max(diff["fused"], abs(verdict["fused"].trust_score - float(batch.at[label, "trust_fused"])))
         decisions += int(verdict["action"] != batch.at[label, "decision"])
@@ -786,7 +900,8 @@ def measure_latency(
 
     Every event of the sampled subjects is fed to the online scorer in chronological order, so the
     incremental M3 state is exactly what a live deployment would hold; only the sampled test
-    events are timed. The same pass reports how far the online path is from the batch scores.
+    events are timed (wall clock and process CPU time). The same pass reports how far the online
+    path is from the batch scores.
     """
     from zt_engine.engine.mock_pep import MockDualLayerPEP, PEPMode
     from zt_engine.online import OnlineScorer
@@ -796,17 +911,18 @@ def measure_latency(
     test_rows = ctx.loc[prepared.splits.test.index]
     chosen = rng.permutation(sorted(set(test_rows["subject_id"].astype(str))))[:subjects]
     scorer, pep = OnlineScorer(pipe), MockDualLayerPEP(PEPMode.MODE2_DUAL_LAYER)
-    timed, online = [], {}
+    timed, cpu_timed, online = [], [], {}
     for subject in chosen:
         stream = ctx[ctx["subject_id"].astype(str) == subject]
         candidates = stream.index[stream.index.isin(test_rows.index)].to_numpy()
         picks = set(rng.choice(candidates, size=min(max(n_samples // max(len(chosen), 1), 1), len(candidates)), replace=False))
         for label, row in stream.iterrows():
-            started = time.perf_counter()
+            started, cpu_started = time.perf_counter(), time.process_time()
             verdict = scorer.submit(row)
             if label in picks:
                 pep.enforce(subject, str(row["asset_id"]), verdict["action"], asset_sensitivity=int(row["asset_sensitivity"]))
                 timed.append((time.perf_counter() - started) * 1000.0)
+                cpu_timed.append((time.process_time() - cpu_started) * 1000.0)
                 online[label] = verdict
     ms = np.array(timed)
     batch = pipe.score(prepared.splits.test, reuse_ctx=True)
@@ -815,6 +931,11 @@ def measure_latency(
         "single_request_p50_ms": float(np.percentile(ms, 50)),
         "single_request_p95_ms": float(np.percentile(ms, 95)),
         "single_request_max_ms": float(ms.max()),
+        # Process CPU time of the same requests (all threads). Unlike the wall clock it excludes the
+        # waits while another process owns the core; Windows accounts it in 15.6 ms ticks, so only
+        # the mean is meaningful.
+        "single_request_cpu_mean_ms": float(np.mean(cpu_timed)),
+        "single_request_cpu_p95_ms": float(np.percentile(cpu_timed, 95)),
         "single_request_samples": int(len(ms)),
         "consistency_online_vs_batch": online_consistency(online, batch),
         "note": "Online path: incremental per-subject M3 state, no DataFrame on the hot path; "
@@ -869,7 +990,8 @@ def run_mvp(
         if resume:
             print(f"[run_mvp] Warning: checkpoint not found at {ckpt_path}; falling back to full primary fit.", flush=True)
             resume = False
-        print(f"[run_mvp] Fitting M1..M5 + val calibration (device={config['project'].get('device', 'auto')}, purge={primary_purge}) ...", flush=True)
+        six = bool(config.get("models", {}).get("m6_joint", {}).get("enabled", True))
+        print(f"[run_mvp] Fitting M1..M5{' + M6 joint' if six else ''} + val calibration (device={config['project'].get('device', 'auto')}, purge={primary_purge}) ...", flush=True)
         pipe = TrustPipeline(config).fit(prepared)
         pipe.save(ckpt_path)
     print(f"[run_mvp] Primary model ready (fit_seconds={pipe.fit_seconds:.1f}s, device={pipe.models['m3_behavior'].device}). Evaluating CERT ...", flush=True)
@@ -894,6 +1016,8 @@ def run_mvp(
         "host_owner_known_rate": float(prepared.ctx["host_owner_known"].mean()),
     }
     results["fusion"] = {**pipe.fusion_report, "comparison_on_val": pipe.fusion.comparison}
+    results["active_models"] = list(pipe.active_models)
+    results["m6_fit_log"] = getattr(pipe.models.get("m6_joint"), "fit_log", None)
     results["m3_feature_columns"] = pipe.m3_feature_columns()
     results["fusion_input_columns"] = pipe.fusion_input_columns()
     results["device"] = str(pipe.models["m3_behavior"].device)
@@ -980,6 +1104,12 @@ def load_topology_source(full_parquet: str | Path) -> pd.DataFrame:
 
 def _pct(value: Any) -> str:
     return "n/a" if value is None else f"{100.0 * float(value):.2f}%"
+
+
+def zero_peripheral_channels(pipe: "TrustPipeline") -> tuple[str, ...]:
+    """Channels removed for the zero-Wazuh / zero-peripheral audit: M2, plus the joint channel in a
+    six-channel pipeline (it reads `usb_mounted` as well)."""
+    return ("m2_device",) + (("m6_joint",) if getattr(pipe, "m6_enabled", False) else ())
 
 
 def _ablation_table(title: str, rows: dict[str, Any], note: str = "") -> list[str]:

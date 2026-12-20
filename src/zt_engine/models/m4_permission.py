@@ -19,6 +19,11 @@ UNSEEN_ACTION_CONFIDENCE = 0.25
 EXFIL_NO_BASELINE_TRUST = 0.3
 CROSS_DOMAIN_C1_WRITE_TRUST = 0.2
 UNKNOWN_USER_CONFIDENCE = 0.5
+# Logon / logoff / device telemetry on a public (c3) asset carries no permission evidence: a fully
+# trusted such event is idle and must not dilute the other channels through fusion.
+NON_ASSET_ACTIONS = frozenset({"Logon", "Logoff", "Device_Event"})
+NON_ASSET_IDLE_CONFIDENCE = 0.25
+NON_ASSET_SENSITIVITY = 3
 WRITE_ACTIONS = frozenset({"File_Write"})
 ADMIN = RoleTier.IT_ADMIN.value
 
@@ -102,6 +107,15 @@ class PermissionMatchModel(BaseTrustModel):
         trust = np.where(exfil_unseen, np.minimum(trust, EXFIL_NO_BASELINE_TRUST), trust)
         c1_write_cross = (c["asset_sensitivity"] == 1) & np.isin(action, list(WRITE_ACTIONS)) & c["cross_domain_flag"] & non_admin
         trust = np.where(c1_write_cross, np.minimum(trust, CROSS_DOMAIN_C1_WRITE_TRUST), trust)
+
+        # Idle non-asset event with nothing to say: keep the trust, drop the epistemic confidence.
+        idle = (
+            np.isin(action, list(NON_ASSET_ACTIONS))
+            & (c["asset_sensitivity"] == NON_ASSET_SENSITIVITY)
+            & ~c["exfil_channel_flag"]
+            & (trust > 0.95)
+        )
+        confidence = np.where(idle, np.minimum(confidence, NON_ASSET_IDLE_CONFIDENCE), confidence)
 
         scores = FrameScores(
             trust=trust, confidence=confidence, hard_gate=np.zeros(len(role), dtype=bool), reasons=[[] for _ in range(len(role))],

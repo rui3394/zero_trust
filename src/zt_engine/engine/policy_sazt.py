@@ -27,11 +27,16 @@ class SAZTPolicyEngine:
         step_up_trust: float = DEFAULT_STEP_UP_TRUST,
         mask_trust: float = DEFAULT_MASK_TRUST,
         own_host_readonly_step_up: bool = True,
+        inactive_offhours_usb_no_step_up: bool = True,
     ) -> None:
         # SA-ZT consequence guard. It knows nothing about asset names: a read-only access on the
         # subject's own terminal with no export channel attached cannot move data anywhere, so
         # a score-driven block is answered with step-up authentication instead of a session kill.
+        # Exception (`inactive_offhours_usb_no_step_up`): an account that is not on the LDAP
+        # roster, working outside working hours with removable media attached, can move data
+        # even with a read-only request, so it is not exempted.
         self.own_host_readonly_step_up = bool(own_host_readonly_step_up)
+        self.inactive_offhours_usb_no_step_up = bool(inactive_offhours_usb_no_step_up)
         self.block_trust = float(block_trust)
         self.step_up_trust = float(step_up_trust)
         self.mask_trust = float(mask_trust)
@@ -47,17 +52,31 @@ class SAZTPolicyEngine:
         )
 
     @staticmethod
-    def _own_host_readonly_no_export(event: dict[str, Any]) -> bool:
+    def _inactive_offhours_usb(event: dict[str, Any]) -> bool:
+        """A roster-less account with removable media attached outside working hours.
+
+        A missing column means the safe default (on the roster / working hours / no media).
+        """
+        return (
+            not bool(event.get("subject_ldap_active", True))
+            and bool(event.get("is_off_hours", False))
+            and bool(event.get("usb_mounted", False))
+        )
+
+    @staticmethod
+    def _own_host_readonly_no_export(event: dict[str, Any], *, strict: bool = True) -> bool:
         """Read-only access on the own terminal (`host_class == 1`) with no export channel.
 
         Such a request has no data-loss consequence of its own, so a score-driven block is
         softened to step-up authentication. Writes, exports, other hosts and every hard-gated
-        request keep their normal handling. The rule looks at no asset name.
+        request keep their normal handling; with `strict`, so does an inactive off-hours USB
+        session. The rule looks at no asset name.
         """
         return (
             int(event.get("host_class", 0) or 0) == 1
             and event.get("action_canonical") == "File_Read"
             and not bool(event.get("exfil_channel_flag", False))
+            and not (strict and SAZTPolicyEngine._inactive_offhours_usb(event))
         )
 
     def evaluate(
@@ -82,7 +101,9 @@ class SAZTPolicyEngine:
         if fused.trust_score < self.block_trust:
             if self._production_monitor(event):
                 return DecisionAction.STEP_UP_AUTH
-            if self.own_host_readonly_step_up and self._own_host_readonly_no_export(event):
+            if self.own_host_readonly_step_up and self._own_host_readonly_no_export(
+                event, strict=getattr(self, "inactive_offhours_usb_no_step_up", True)
+            ):
                 return DecisionAction.STEP_UP_AUTH
             return DecisionAction.BLOCK
         if sensitivity == AssetSensitivity.C1_HIGH and fused.trust_score < self.mask_trust:
@@ -105,12 +126,22 @@ class SAZTPolicyEngine:
             & (action == "File_Read")
             & (sensitivity != AssetSensitivity.C1_HIGH)
         )
-        # The guard never overrides a hard gate, so it only applies to score-driven blocks.
+        # The guard never overrides a hard gate, so it only applies to score-driven blocks. Missing
+        # context columns mean the safe default, as in `evaluate`: on the roster / working hours /
+        # no removable media.
+        n = len(df)
+        strict = bool(getattr(self, "inactive_offhours_usb_no_step_up", True))
+
+        def flag(column: str, default: bool = False) -> np.ndarray:
+            return df[column].to_numpy(dtype=bool) if column in df else np.full(n, default, dtype=bool)
+
+        inactive_usb = strict & ~flag("subject_ldap_active", True) & flag("is_off_hours") & flag("usb_mounted")
         readonly = (
             (host_class == 1)
             & (action == "File_Read")
             & ~df["exfil_channel_flag"].to_numpy(dtype=bool)
-        ) if self.own_host_readonly_step_up else np.zeros(len(df), dtype=bool)
+            & ~inactive_usb
+        ) if self.own_host_readonly_step_up else np.zeros(n, dtype=bool)
         low = ~hard & (trust < self.block_trust)
         guarded = low & (monitor | readonly)
         step_up = ~hard & ~low & (trust < self.step_up_trust)

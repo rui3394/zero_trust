@@ -14,6 +14,7 @@ import pyarrow.parquet as pq
 
 from zt_engine.data.splits import fit_dedicated_owner_pc
 from zt_engine.etl.cert_adapter import (
+    CERT_DATASET_TAG,
     UNKNOWN_DOMAIN,
     iter_cert_canonical_chunks,
     load_cert_answers,
@@ -34,13 +35,14 @@ SPEDIA_KEY = "spedia"
 # Dictionary-encoded columns: integer codes indexing `vocab_and_maps.json`.
 ENUM_COLUMNS: tuple[str, ...] = ("subject_role_tier", "subject_domain", "action_canonical")
 DICT_COLUMNS: tuple[str, ...] = ("subject_id", "host_id", "asset_id", "source_type")
+# `asset_id` is int32: r6.2 has more asset clusters than int16 can address (the others stay int16).
 CODE_DTYPES: dict[str, str] = {
     "subject_role_tier": "int8",
     "subject_domain": "int16",
     "action_canonical": "int8",
     "subject_id": "int16",
     "host_id": "int16",
-    "asset_id": "int16",
+    "asset_id": "int32",
     "source_type": "int8",
     "subject_supervisor_id": "int16",
     "asset_sensitivity": "int8",
@@ -181,14 +183,15 @@ def _cert_summary(df: pd.DataFrame) -> dict[str, Any]:
 
 
 def build_all_parquets(config: dict[str, Any], *, base_dir: str | Path = ".") -> dict[str, Any]:
-    """Execute CERT r5.2 & SPEDIA ETL, export ZSTD Parquets + vocab maps, return audit summary."""
+    """Execute CERT (r5.2 or r6.2) & SPEDIA ETL, export ZSTD Parquets + vocab maps, return audit summary."""
     base = Path(base_dir)
     raw_cfg, proc_cfg = config["raw_data"], config["processed_data"]
     sampling = config.get("mvp_sampling", {})
     seed = int(config.get("project", {}).get("seed", 42))
+    dataset_tag = str(raw_cfg.get("cert_dataset_tag", CERT_DATASET_TAG))  # "5.2" (default) or "6.2"
 
-    # ---- CERT r5.2 --------------------------------------------------------------------------
-    chunks = list(iter_cert_canonical_chunks(base / raw_cfg["cert_r52_dir"]))
+    # ---- CERT ------------------------------------------------------------------------------
+    chunks = list(iter_cert_canonical_chunks(base / raw_cfg["cert_r52_dir"], dataset_tag=dataset_tag))
     cert = pd.concat(chunks, ignore_index=True)
     del chunks
     for col in ("subject_id", "host_id", "asset_id", "subject_domain", "subject_role_tier", "source_type"):
@@ -213,7 +216,7 @@ def build_all_parquets(config: dict[str, Any], *, base_dir: str | Path = ".") ->
     vocab = _build_vocab(cert, spedia, base / raw_cfg["cert_r52_dir"] / "LDAP")
 
     ldap = load_point_in_time_ldap(base / raw_cfg["cert_r52_dir"] / "LDAP")
-    insiders, _ = load_cert_answers(base / raw_cfg["cert_r52_dir"] / "answers")
+    insiders, _ = load_cert_answers(base / raw_cfg["cert_r52_dir"] / "answers", dataset_tag=dataset_tag)
     mvp_users = select_stratified_mvp_users(
         ldap,
         insiders,

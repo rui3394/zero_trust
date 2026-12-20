@@ -53,6 +53,60 @@ BATCH_ROWS_CUDA = 32_000  # GPU T4 (15 GB VRAM) cap for ~3x faster full-scale ba
 CROP_LENGTH = 96
 LOW_LIKELIHOOD_RATIO = 2.0
 
+# Empirical-Bayes shrinkage of an event's role-prototype deviation / head NLL toward the subject's
+# own 5%-trimmed reference, in z-space (`z_space_shrink`). Fitted on the train partition only.
+MAD_TO_STD = 1.4826  # median absolute deviation -> sigma under normality
+SCALE_FLOOR = 1e-3
+DEFAULT_SHRINKAGE: dict[str, Any] = {
+    "enabled": True,
+    "kappa": 250.0,  # pseudo-count of the role reference against the user's own train samples
+    "alpha_dev": 0.50,  # largest share of the user's own z in the effective deviation z
+    "alpha_nll": 0.35,  # ... and in the effective head-NLL z
+    "trim_q": 0.95,  # a user's own reference drops its most deviating top `1 - trim_q` samples
+    "dev_std_floor": 0.55,  # a user's deviation scale is never below this share of the role's
+    "nll_std_floor": 0.60,  # ... same for the head-NLL scale
+    "min_user_events": 50,  # below this the user keeps the pure role reference (`lam = 0`)
+}
+INDEX_ROLE = {v: k for k, v in ROLE_INDEX.items()}
+
+
+def weighted_risk(nll: np.ndarray, unseen: np.ndarray, ref_nll: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """`(risk, ratio, weights)`: per-head NLL over its reference, averaged with `HEAD_WEIGHTS`.
+
+    An unseen action class drops the action head and renormalises. One definition shared by the
+    batch scorer and the single-request path, so both compute the same `risk` bit for bit.
+    """
+    ratio = np.asarray(nll, dtype=np.float64) / np.maximum(np.asarray(ref_nll, dtype=np.float64), 1e-6)
+    weights = np.repeat(HEAD_WEIGHTS[None, :], len(ratio), axis=0)
+    weights[np.asarray(unseen, dtype=bool), 0] = 0.0
+    weights = weights / weights.sum(axis=1, keepdims=True)
+    return (weights * ratio).sum(axis=1), ratio, weights
+
+
+def z_space_shrink(
+    value: np.ndarray,
+    user_value: np.ndarray,
+    weight: np.ndarray,
+    loc_role: np.ndarray,
+    scale_role: np.ndarray,
+    loc_user: np.ndarray,
+    scale_user: np.ndarray,
+) -> np.ndarray:
+    """Shrink one score between its role baseline and the subject's own, all expressed as z.
+
+    `z = (1 - weight) * z_role + weight * z_user`, mapped back onto the role scale and floored at
+    0. A row with `weight == 0` (unseen / unprofiled user, or a skipped head) returns `value`
+    itself, which is exactly the unshrunk role reference.
+    """
+    value = np.asarray(value, dtype=np.float64)
+    weight = np.asarray(weight, dtype=np.float64)
+    if not np.any(weight > 0.0):
+        return value
+    z_role = (value - loc_role) / scale_role
+    z_user = (np.asarray(user_value, dtype=np.float64) - loc_user) / scale_user
+    shrunk = loc_role + scale_role * ((1.0 - weight) * z_role + weight * z_user)
+    return np.where(weight > 0.0, np.maximum(0.0, shrunk), value)
+
 
 @dataclass
 class M3TrainData:
@@ -289,6 +343,7 @@ class BehaviorTrustModel(BaseTrustModel):
         hidden_dim: int = 32,
         device: str = "auto",
         implicit_window: int = DEFAULT_IMPLICIT_WINDOW,
+        bayesian_shrinkage: Mapping[str, Any] | None = None,
     ) -> None:
         if allow_cheat_words:
             raise ValueError(
@@ -302,14 +357,31 @@ class BehaviorTrustModel(BaseTrustModel):
         self.hidden_dim = hidden_dim
         self.device_name = device
         self.device = resolve_device(device)
+        self.shrinkage: dict[str, float] = {
+            **DEFAULT_SHRINKAGE,
+            **{k: float(v) for k, v in (bayesian_shrinkage or {}).items() if k != "enabled"},
+            "enabled": bool((bayesian_shrinkage or {}).get("enabled", DEFAULT_SHRINKAGE["enabled"])),
+        }
         self.spec: FeatureSpec | None = None
         self.net: CausalDualGCNGRU | None = None
         self.ref_nll: np.ndarray | None = None  # per head: 99th percentile of normal train events
         self.ref_dev: dict[str, float] = {}
+        self.shrink: dict[str, Any] | None = None  # role-level robust references (None = no shrinkage)
+        self.user_count: dict[str, int] = {}  # usable train events per profiled user
+        self._user_index: dict[str, int] = {}
+        self._user_proto: np.ndarray | None = None  # (users, hidden_dim) float64, L2-normalized
+        self._user_stats: np.ndarray | None = None  # (users, 5): n_u, m_dev, s_dev, m_nll, s_nll
         self.train_log: list[dict[str, float]] = []
         self._fitted_frame: pd.DataFrame | None = None
         self._fitted_cache: dict[str, np.ndarray] | None = None
         self.online_states: dict[str, OnlineBehaviorState] = {}
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        # A checkpoint written before the empirical-Bayes shrinkage existed keeps the pure role reference.
+        self.__dict__.update(state)
+        for name, value in (("shrink", None), ("user_count", {}), ("_user_index", {}), ("_user_proto", None), ("_user_stats", None)):
+            self.__dict__.setdefault(name, value)
+        self.__dict__.setdefault("shrinkage", {**DEFAULT_SHRINKAGE, "enabled": False})
 
     # ------------------------------------------------------------------ encoding
     def encode(self, df: pd.DataFrame) -> dict[str, np.ndarray]:
@@ -490,16 +562,20 @@ class BehaviorTrustModel(BaseTrustModel):
         if best_state is not None:
             self.net.load_state_dict({k: v.to(self.device) for k, v in best_state.items()})
         self._fitted_frame = df
-        self._fit_references(feats, loss_mask)
+        self._fit_references(feats, loss_mask, df["subject_id"].astype(str).to_numpy())
         return self
 
     # ------------------------------------------------------------------ batch scoring
     def _run_groups(self, feats: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
-        """Score every event of a frame: per-head NLL, role-prototype deviation, history depth."""
+        """Score every event of a frame: per-head NLL, role-prototype deviation, history depth, state.
+
+        `states` is the L2-normalized GRU state *after* absorbing each event (steps `<= i` only).
+        """
         n = len(feats["target"])
         nll = np.zeros((n, len(HEADS)), dtype=np.float32)
         dev = np.zeros(n, dtype=np.float32)
         depth = np.zeros(n, dtype=np.int32)
+        states = np.zeros((n, self.hidden_dim), dtype=np.float32)
         groups = self._groups(feats)
         prototypes = F.normalize(self.net.prototypes, dim=-1)
         self.net.eval()
@@ -512,14 +588,15 @@ class BehaviorTrustModel(BaseTrustModel):
             for batch_ids in batches:
                 members = [groups[g] for g in batch_ids]
                 batch = self._pad_batch(feats, members)
-                _, states, heads = self._forward(batch)
+                _, states_tensor, heads = self._forward(batch)
                 per_head = [heads[name] for name in HEADS]
-                deviation = 1.0 - (states * prototypes[batch["role"]]).sum(dim=-1)
+                deviation = 1.0 - (states_tensor * prototypes[batch["role"]]).sum(dim=-1)
                 for row, idx in enumerate(members):
                     m = len(idx)
                     for h, values in enumerate(per_head):
                         nll[idx, h] = values[row, :m].float().cpu().numpy()
                     dev[idx] = deviation[row, :m].float().cpu().numpy()
+                    states[idx] = states_tensor[row, :m].float().cpu().numpy()
                     depth[idx] = np.arange(m)
                     scored_rows += m
                 if log_progress and (scored_rows * 100 // n) >= next_pct:
@@ -529,9 +606,12 @@ class BehaviorTrustModel(BaseTrustModel):
                         flush=True,
                     )
                     next_pct = (pct // 20 + 1) * 20
-        return {"nll": nll, "dev": dev, "depth": depth, "unseen": feats["unseen_action"], "roles": feats["role"]}
+        return {
+            "nll": nll, "dev": dev, "depth": depth, "unseen": feats["unseen_action"], "roles": feats["role"],
+            "states": states,
+        }
 
-    def _fit_references(self, feats: dict[str, np.ndarray], loss_mask: np.ndarray) -> None:
+    def _fit_references(self, feats: dict[str, np.ndarray], loss_mask: np.ndarray, subjects: np.ndarray) -> None:
         cache = self._run_groups(feats)
         usable = loss_mask & (cache["depth"] >= 1)
         self.ref_nll = np.array([np.percentile(cache["nll"][usable, h], REF_PERCENTILE) for h in range(len(HEADS))])
@@ -540,20 +620,119 @@ class BehaviorTrustModel(BaseTrustModel):
         for role, name in sorted((v, k) for k, v in ROLE_INDEX.items()):
             rows = usable & (cache["roles"] == role)
             self.ref_dev[name] = float(np.percentile(dev[rows], DEV_REF_PERCENTILE)) if rows.any() else 1.0
+        self._fit_shrinkage(cache, usable, subjects)
         self._fitted_cache = cache
 
-    def _trust(
-        self, nll: np.ndarray, dev: np.ndarray, depth: np.ndarray, unseen: np.ndarray, roles_str: np.ndarray
-    ) -> tuple[np.ndarray, np.ndarray, dict[str, np.ndarray]]:
+    def _fit_shrinkage(self, cache: dict[str, np.ndarray], usable: np.ndarray, subjects: np.ndarray) -> None:
+        """Robust role references and 5%-trimmed per-user references, on usable train events only."""
+        self.shrink, self.user_count, self._user_index, self._user_proto, self._user_stats = None, {}, {}, None, None
+        cfg = self.shrinkage
+        if not cfg["enabled"]:
+            return
+        dev, roles, states = cache["dev"], cache["roles"], cache["states"]
+        risk, _, _ = weighted_risk(cache["nll"], cache["unseen"], self.ref_nll)
+
+        def robust(values: np.ndarray) -> tuple[float, float]:
+            median = float(np.median(values))
+            return median, max(MAD_TO_STD * float(np.median(np.abs(values - median))), SCALE_FLOOR)
+
+        idx = np.flatnonzero(usable)
+        dev_loc, dev_scale, nll_loc, nll_scale = {}, {}, {}, {}
+        for role, name in sorted((v, k) for k, v in ROLE_INDEX.items()):
+            rows = idx[roles[idx] == role]
+            if not len(rows):
+                continue
+            dev_loc[name], dev_scale[name] = robust(dev[rows])
+            nll_loc[name], nll_scale[name] = robust(risk[rows])
+        g_dev = robust(dev[idx])
+        g_nll = robust(risk[idx])
+        self.shrink = {
+            "dev_loc": dev_loc, "dev_scale": dev_scale, "nll_loc": nll_loc, "nll_scale": nll_scale,
+            "global_dev": g_dev, "global_nll": g_nll,
+        }
+
+        users = subjects[idx]
+        order = np.argsort(users, kind="stable")
+        sorted_users = users[order]
+        starts = np.flatnonzero(np.r_[True, sorted_users[1:] != sorted_users[:-1]])
+        protos, stats = [], []
+        for a, b in zip(starts, np.r_[starts[1:], len(order)]):
+            n_u = b - a
+            if n_u < cfg["min_user_events"]:
+                continue
+            rows = idx[order[a:b]]
+            names, counts = np.unique(roles[rows], return_counts=True)
+            role = INDEX_ROLE.get(int(names[np.argmax(counts)]), "")
+            keep = int(np.ceil(cfg["trim_q"] * n_u))
+            trimmed = rows[np.argsort(dev[rows], kind="stable")[:keep]]  # drop the 5% most role-deviating
+            hidden = states[trimmed].astype(np.float64)
+            proto = hidden.mean(axis=0)
+            norm = float(np.linalg.norm(proto))
+            proto = proto / norm if norm > 1e-12 else proto
+            d_user = 1.0 - (hidden * proto).sum(axis=1)
+            m_dev, s_dev = robust(d_user)
+            s_dev = max(s_dev, cfg["dev_std_floor"] * dev_scale.get(role, g_dev[1]))
+            low = rows[np.argsort(risk[rows], kind="stable")[:keep]]  # ... and the 5% highest-NLL
+            m_nll, s_nll = robust(risk[low])
+            s_nll = max(s_nll, cfg["nll_std_floor"] * nll_scale.get(role, g_nll[1]))
+            self.user_count[str(sorted_users[a])] = int(n_u)
+            self._user_index[str(sorted_users[a])] = len(protos)
+            protos.append(proto)
+            stats.append((n_u, m_dev, s_dev, m_nll, s_nll))
+        self._user_proto = np.array(protos, dtype=np.float64).reshape(len(protos), self.hidden_dim)
+        self._user_stats = np.array(stats, dtype=np.float64).reshape(len(stats), 5)
+
+    def risk_terms(
+        self, nll: np.ndarray, dev: np.ndarray, states: np.ndarray | None, unseen: np.ndarray,
+        roles_str: np.ndarray, subjects: np.ndarray,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """`(nll_ratio, deviation_ratio)` of scored rows: plain role ratios, or shrunk in z-space.
+
+        The same vectorized formula serves any number of rows, so the batch scorer and the
+        single-request path (one row) agree bit for bit on identical inputs.
+        """
         assert self.ref_nll is not None
-        ratio = nll / np.maximum(self.ref_nll, 1e-6)
-        weights = np.repeat(HEAD_WEIGHTS[None, :], len(ratio), axis=0)
-        # Unseen action class: the action head is skipped and the shared context heads keep scoring.
-        weights[unseen, 0] = 0.0
-        weights = weights / weights.sum(axis=1, keepdims=True)
-        risk = (weights * ratio).sum(axis=1)
+        risk, _, _ = weighted_risk(nll, unseen, self.ref_nll)
         ref_dev = np.array([self.ref_dev.get(role, 1.0) for role in roles_str], dtype=np.float64)
-        dev_ratio = dev / np.maximum(ref_dev, 1e-6)
+        # No profiled user (nobody reached `min_user_events`): the plain role ratios, as without shrinkage.
+        if self.shrink is None or states is None or not self._user_index:
+            return risk, np.asarray(dev, dtype=np.float64) / np.maximum(ref_dev, 1e-6)
+        cfg, tab = self.shrinkage, self.shrink
+        rows = np.array([self._user_index.get(u, -1) for u in subjects], dtype=np.int64)
+        profiled = rows >= 0
+        safe = np.where(profiled, rows, 0)
+        stats = self._user_stats[safe]
+        n_u = np.where(profiled, stats[:, 0], 0.0)  # an unseen user has `n_u = 0` -> `lam = 0`
+        lam = n_u / (n_u + cfg["kappa"])
+        d_user = np.zeros(len(dev), dtype=np.float64)
+        if profiled.any():
+            hit = np.flatnonzero(profiled)
+            d_user[hit] = 1.0 - (np.asarray(states[hit], dtype=np.float64) * self._user_proto[safe[hit]]).sum(axis=1)
+
+        def role_reference(loc: dict[str, float], scale: dict[str, float], glob: tuple[float, float]) -> tuple[np.ndarray, np.ndarray]:
+            return (
+                np.array([loc.get(role, glob[0]) for role in roles_str], dtype=np.float64),
+                np.array([scale.get(role, glob[1]) for role in roles_str], dtype=np.float64),
+            )
+
+        loc, scale = role_reference(tab["dev_loc"], tab["dev_scale"], tab["global_dev"])
+        dev_eff = z_space_shrink(dev, d_user, cfg["alpha_dev"] * lam, loc, scale, stats[:, 1], stats[:, 2])
+        loc, scale = role_reference(tab["nll_loc"], tab["nll_scale"], tab["global_nll"])
+        # Unseen action class: the action head is skipped, so the user's NLL reference would not match.
+        weight_nll = cfg["alpha_nll"] * lam * np.where(np.asarray(unseen, dtype=bool), 0.0, 1.0)
+        risk = z_space_shrink(risk, risk, weight_nll, loc, scale, stats[:, 3], stats[:, 4])
+        return risk, dev_eff / np.maximum(ref_dev, 1e-6)
+
+    def _trust(
+        self, nll: np.ndarray, dev: np.ndarray, depth: np.ndarray, unseen: np.ndarray, roles_str: np.ndarray,
+        *, subjects: np.ndarray | None = None, states: np.ndarray | None = None,
+    ) -> tuple[np.ndarray, np.ndarray, dict[str, np.ndarray]]:
+        risk, ratio, _ = weighted_risk(nll, unseen, self.ref_nll)
+        ref_dev = np.array([self.ref_dev.get(role, 1.0) for role in roles_str], dtype=np.float64)
+        if self.shrink is None or subjects is None:
+            risk, dev_ratio = risk, dev / np.maximum(ref_dev, 1e-6)
+        else:
+            risk, dev_ratio = self.risk_terms(nll, dev, states, unseen, roles_str, subjects)
         trust = np.exp(-(0.9 * risk + DEVIATION_WEIGHT * np.clip(dev_ratio, 0.0, None)))
         confidence = np.clip(0.3 + 0.7 * np.sqrt(depth / 10.0), 0.0, 1.0)
         confidence = np.where(unseen, confidence * UNSEEN_ACTION_CONFIDENCE, confidence)
@@ -566,6 +745,7 @@ class BehaviorTrustModel(BaseTrustModel):
         """Vectorized scoring. `context["history"]` = the subject's earlier events (optional)."""
         history = (context or {}).get("history")
         roles_str = df["subject_role_tier"].astype(str).to_numpy()
+        subjects = df["subject_id"].astype(str).to_numpy()
         if history is not None and len(history):
             combined = pd.concat([history, df.reset_index(drop=True)], ignore_index=True)
             cache = self._run_groups(self.encode(combined))
@@ -574,8 +754,13 @@ class BehaviorTrustModel(BaseTrustModel):
             cache = self._fitted_cache
         else:
             cache = self._run_groups(self.encode(df.reset_index(drop=True)))
-        trust, confidence, extras = self._trust(cache["nll"], cache["dev"], cache["depth"], cache["unseen"], roles_str)
+        trust, confidence, extras = self._trust(
+            cache["nll"], cache["dev"], cache["depth"], cache["unseen"], roles_str,
+            subjects=subjects, states=cache["states"],
+        )
         unseen = cache["unseen"]
+        # The strictly causal hidden state of every event (steps `<= t`), for the joint channel.
+        extras["state_vec"] = cache["states"]
         scores = FrameScores(
             trust=trust, confidence=confidence, hard_gate=np.zeros(len(trust), dtype=bool),
             reasons=[[] for _ in range(len(trust))], extras=extras,
