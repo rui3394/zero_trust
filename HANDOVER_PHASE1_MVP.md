@@ -1,8 +1,8 @@
-# T01 零信任工业数据安全引擎 — 阶段一（MVP V1.5.1）项目总结与阶段二交接手册
+# T01 零信任工业数据安全引擎 — V2.0-Full 封板总结与阶段二交接手册
 
-> **文档定位**：本文件是阶段一（MVP 第一版）的正式收官总结，也是**下一会话 AI 的唯一冷启动入口**。阅读本文件 + [MVP_REPORT.md](file:///d:/project/zero_trust/MVP_REPORT.md) + [literature_analysis_matrix.md](file:///d:/project/zero_trust/literature_analysis_matrix.md)，即可在 2 分钟内完整接手代码、实验真源、工程红线与阶段二演进路线。  
-> **封板时间**：2026-12-07 | **代码基线**：GitHub `git@github.com:rui3394/zero_trust.git` 分支 `main`（最新代码提交 `71d1f99` 之上追加本手册）  
-> **本地环境**：Windows 11 / i5-11300H (4C8T) / 16 GB RAM / `.venv\Scripts\python.exe`（Python 3.10, `torch 2.8.0+cpu`, `pytest 9.2`）  
+> **文档定位**：本文件是项目从阶段一（V1.5.1）跃升至**阶段二 P0 封板（V2.0-Full）**的正式总账，也是**下一会话 AI 的唯一冷启动入口**。阅读本文件 + [MVP_REPORT.md](file:///d:/project/zero_trust/MVP_REPORT.md) + [literature_analysis_matrix.md](file:///d:/project/zero_trust/literature_analysis_matrix.md)，即可在 2 分钟内完整接手代码、实验真源、工程红线与后续演进路线。  
+> **最新封板时间**：2026-12-21（V2.0-Full Colab T4 全量 2,000 人独立确认完成） | **代码基线**：GitHub `git@github.com:rui3394/zero_trust.git` 分支 `main`（V2.0 核心提交 `f8d4bc4` + 收尾文档/合并表修复）  
+> **本地环境**：Windows 11 / i5-11300H (4C8T) / 16 GB RAM / `.venv\Scripts\python.exe`（Python 3.10, `torch 2.8.0+cpu`, `pytest 9.2`，**75/75 单测全过**）  
 > **云端环境**：Google Colab Free **NVIDIA T4 GPU (15 GB VRAM)** / 12.7 GB System RAM / Ubuntu Linux（一键脚本 [notebooks/colab_t4_full_r52.ipynb](file:///d:/project/zero_trust/notebooks/colab_t4_full_r52.ipynb)，Google Drive `MyDrive/zero_trust/` 持久化数据、权重与日志）
 
 ---
@@ -32,16 +32,16 @@
 | `src/zt_engine/schema.py` | 12 字段跨平台统一 Schema、角色/密级枚举、`find_leaking_columns` 导入期防泄露断言 |
 | `src/zt_engine/etl/` | `cert_adapter.py`、`spedia_adapter.py`、`build_parquet.py`（标准化 Parquet + 词表构建） |
 | `src/zt_engine/data/` | `splits.py`（严格时间切分、未见冷启动抽样、严格因果滑窗 `24h/7d USB` & 专属机推断）、`graph_builder.py` |
-| `src/zt_engine/models/` | `m1_identity.py` ~ `m5_context.py`、`features.py`、`base.py`（五维独立打分模型） |
-| `src/zt_engine/engine/` | `fusion.py`（`TailRiskFusion`）、`session_risk.py`（U2）、`gates.py`（6 硬门控 + `gate_rank_tier`）、`policy_sazt.py`、`mock_pep.py` |
-| `src/zt_engine/online.py` | 无 pandas 热路径单请求在线引擎（`_RingTensor` 零拷贝增量 Layer-1/2 缓存，与批量 `< 1e-6` 一致） |
-| `src/zt_engine/pipeline.py` | 端到端 `TrustPipeline` 训练/校准/评估/持久化（支持 `--eval-checkpoint` 快速热重评与消融 A/U2/B/C） |
+| `src/zt_engine/models/` | `m1_identity.py` ~ `m5_context.py` + **`m6_joint.py`（V2.0 二阶角色条件化跨维联合隔离，128 棵轴对齐树）**、`features.py`、`base.py` |
+| `src/zt_engine/engine/` | `fusion.py`（`TailRiskFusion`，V2.0 前向窗口生存律 `h=4` + `m6_joint` 佐证显著性门控）、`session_risk.py`（U2 + 高危 `Logoff` 残余继承）、`gates.py`（6 硬门控 + `gate_rank_tier`）、`policy_sazt.py`（含离职夜间 U 盘读不豁免）、`mock_pep.py` |
+| `src/zt_engine/online.py` | 无 pandas 热路径单请求在线引擎（`_RingTensor` 零拷贝增量 Layer-1/2 缓存 + M6 标量快路径，本地 `2.99 ms`、与批量 `≤ 5.1e-7` 一致） |
+| `src/zt_engine/pipeline.py` | 端到端 `TrustPipeline` 六通道训练/校准/评估/持久化（支持 `--eval-checkpoint` 快速热重评与消融 A/U2/B/C） |
 | `src/zt_engine/transfer.py` | CERT → SPEDIA 三档跨域迁移（Strict Zero-shot / 无监督前 20% 自适应 / Few-shot 1%, 5%） |
 | `src/zt_engine/eval/` | `metrics.py`（低误报指标、工业误阻断、BTCE 泄露前提前量）、`baselines.py`（5 大同口径顶会/经典基线） |
-| `scripts/` | `run_etl.py`、`train_and_eval_mvp.py`、`run_baselines_cert.py`、`run_mvp_demo.py` |
-| `configs/` | `mvp_local_cpu.yaml`（本地 300 人快速迭代）、`colab_t4_full.yaml`（Colab T4 全量 2,000 人） |
-| `notebooks/colab_t4_full_r52.ipynb` | Colab T4 一键脚本（支持 `baselines_plus_hot_eval` / `baselines_only` / `full_retrain_only`、Drive 直链与自动断连） |
-| `tests/` | `test_anti_leakage.py` + `test_pipeline_smoke.py`（共 **42 项单测全通过**） |
+| `scripts/` | `run_etl.py`、`train_and_eval_mvp.py`、`run_baselines_cert.py`、`run_mvp_demo.py`、`run_phase2_p0_steps.py` |
+| `configs/` | `mvp_local_cpu.yaml`（本地 300 人快速迭代）、`colab_t4_full.yaml`（Colab T4 全量 2,000 人；单测锁死两份配置算法参数 100% 一致） |
+| `notebooks/colab_t4_full_r52.ipynb` | Colab T4 V2.0 一键脚本（隔离落盘 `colab_t4_full_v20/`、75 项单测、自动合并 5 大基线对比表与自动断连） |
+| `tests/` | `test_anti_leakage.py` + `test_pipeline_smoke.py`（共 **75 项单测全通过**） |
 
 ### 2.2 关键文档与归档结果索引
 - **正式实验总报告（已推送 GitHub）**：[MVP_REPORT.md](file:///d:/project/zero_trust/MVP_REPORT.md)（完整记录 V1.0 → V1.5 → V1.5.1 与 Table 1 实测）
@@ -52,7 +52,9 @@
 - **云端全量原始结果归档（本地 `outputs/`，未推 git）**：
   - `outputs/colab_t4_full/`（V1.0-Full 全量 2,000 人基线）
   - `outputs/colab_t4_full_v15/`（V1.5-Full 含完整消融 B 与四场景双层 PEP 回放）
-  - `outputs/colab_t4_full_v151/`（**最新封板**：V1.5.1 两档门控修复 + 5 大顶会基线同口径全量对比 `baseline_comparison.md/.json`）
+  - `outputs/colab_t4_full_v151/`（阶段一封板：V1.5.1 + 5 大顶会基线同口径全量对比 `baseline_comparison.md/.json`）
+  - **`outputs/colab_t4_full_v20/`（最新封板 · V2.0-Full：`f8d4bc4`，9/9 核心指标全部断层第 1，含完整消融 A/U2/B/C、PEP 回放与合并基线表 `baseline_comparison_v20.md`）**
+  - `outputs/phase2_p0/`（本地 300 人开发集 Step 0–5 递进消融、热标定与 3 种子 `42/2025/3407` 完整归档）
 
 ---
 
@@ -87,8 +89,21 @@
 | `GIDS-Lite` (CCS'26) | 0.9256 | 0.1349 | 11.94% | 50.18% | 0.9470 / 62.37% | 1.35% / 23.66% *(崩)* | 7.05% | 44/47 *(3.15% FPR)* | 0.0008 |
 | `ISFL-AE` (TIFS'26) | 0.9356 | 0.1677 | 2.67% | 71.65% | **0.9539 / 89.87%** | 0.00% / 15.04% *(崩)* | 2.26% | 40/47 (85.1%) | **0.0002** |
 | `2512.18483v1-CausalClean` (仅 M3) | 0.8084 | 0.2089 | 20.89% | 63.56% | — | — | — | — | — |
-| `IsolationForest` (29 维全特征) | **0.9371** | 0.5926 | 53.71% | 70.24% | 0.9422 / 75.98% | **42.25%** / 1.39% | 1.28% | 43/47 *(S2 0.17%)* | 0.0102 |
-| **★ T01 V1.5.1（我方全系统）** | 0.9338 | **0.6200** | **57.60%** | **73.81%** | 0.9512 / 80.45% | **42.25%** / 0.98% | **0.05%** | **44/47 (93.62%)** | 0.0249 |
+| `IsolationForest` (29 维全特征) | 0.9371 | 0.5926 | 53.71% | 70.24% | 0.9422 / 75.98% | 42.25% / 1.39% | 1.28% | 43/47 *(S2 0.17%)* | 0.0102 |
+| T01 V1.5.1（阶段一基线） | 0.9338 | 0.6200 | 57.60% | 73.81% | 0.9512 / 80.45% | 42.25% / 0.98% | 0.05% | 44/47 (93.62%) | 0.0249 |
+| **★ T01 V2.0（阶段二 P0 封板）** | **0.9403** | **0.6547** | **57.87%** | **78.60%** | **0.9570** / 85.97% | **43.60%** / 1.09% | **0.02%** | **46/47 (97.87%)** | 0.0668 |
+
+### 3.5 阶段二 P0（V2.0-Full · `f8d4bc4`）独立确认总账与客观观察
+1. **架构升级摘要（零破坏五维正交归因）**：`M1–M5` 保持物理通道正交（修补 `M2` 冷启动未见用户惩罚 bug、`M3` 5% 截尾原型 + Z 空间方差对齐经验贝叶斯收缩、`M4` 非资产低闲置置信度 `0.25`、`M5` `max_samples=16,384` + 个人班次 Dirichlet 收缩 + 按角色连续尾部 `(2.0, 0.40)`）+ 新增独立二阶通道 `m6_joint`（按 `ITAdmin` vs `Non-Admin` 分桶的 128 棵轴对齐孤立树，吃 24 维因果表格 + `M3` 8 维冻结正交隐状态、严禁 `device_alert_level` 与 `m3_nll/dev` 标量、`w_6=0.55` + 一阶佐证显著性门控 `p<0.20`）+ `fusion.py` 前向窗口生存律（`h=4` 验证秩，零扭曲离散结点且在线误差 `1.28e-7`）+ `U2` 高危 `Logoff` 残余继承 + `SA-ZT` 离职夜间 U 盘读不豁免。
+2. **本地 300 人开发集 3 种子验证（`42 / 2025 / 3407`）**：`PR-AUC 0.6972±0.0282 → 0.7365±0.0126 (+3.93 pp)`、`R@1% 63.71±6.32% → 73.55±2.55% (+9.84 pp)`、`ROC 0.9314 → 0.9408`、`BTCE 91.49% → 95.74%±0.00%`；空闲 1,992 样本单请求 **`2.99 ms`（p95 `3.28 ms`）**，批/在线误差 `≤ 5.08e-7`（`m6_joint=0.0`、`0` 不一致）；**75/75 单测全过**。
+3. **Colab T4 全量 2,000 人独立确认（`outputs/colab_t4_full_v20/`）**：
+   - **9/9 核心指标全场 #1**：`ROC 0.9403`、`PR-AUC 0.6547`（领先第 2 名 `IF` `+6.21 pp`）、`R@0.1% 57.87%`、`R@0.5% 76.56% (+7.11 pp)`、`R@1% 78.60% (+4.79 pp)`、`@op Recall 77.19% / FPR 0.87%`、`Unseen R@1% 43.60%`、`ITAdmin 跨机登录误拦 0.02%`（4/20,553，全跨机事件误拦 `3.53% → 0.27%` 降 13 倍，全角色诱饵 `1.10% → 0.18%` 降 6 倍，非管理员诱饵 `0.12%`）、`BTCE 46/47 = 97.87%`（S1/S3/S4 均 100%，中位提前 `601.5 h`）。
+   - **短板场景彻底翻盘**：S1 `20.44% → 45.30%`（反超 `IF 39.78%`）、S3 `77.50% → 97.50%`（反超 `IF 95.00%`）、S4 **`99.88%`**（1,720/1,722）；消融 B `purge=False`（`PR 0.6547, R@1% 78.60%`）与 `purge=True`（`PR 0.6611, R@1% 78.45%`）基本无损；单请求批/在线误差 `2.64e-7`（`fused 1.28e-7`、`0/192` 不一致），T4 单请求 `5.60 ms`（快于 V1.5.1 的 `6.24 ms`）。
+4. **3 条坦诚记录与下一站预警**：
+   - `Unseen FPR = 1.09%`（略超 `1.0%` 线 `0.09 pp`，但远优于 `IF 1.39%`、`ISFL-AE 15.04%`、`GIDS-Lite 23.66%`）；
+   - `Fusion_SessionAcc` 无闸门 `R@0.1% = 60.19%` 高于 `Full_System 57.87%`（Tier 1 `GATE_EXTREME_USB_RATE_SURGE` 在 Top 0.1% 占掉约 300+ 良性槽位，可记入讨论或后续优化）；
+   - Colab 含消融 B 峰值内存达 **`11,029 MB`（11.0 / 12.7 GB）**，下一站接入 **`CERT r6.2`（4,000 人，事件数 ~2×）** 时必须优先做好内存治理（流式/分块打分 + `--skip-ablation-b` + 显式 `gc.collect()`）；
+   - 回放 `story_4b`（CERT 固定阈值直迁 SPEDIA）中 `benign_simulation_login` 触发 1/2 保守误拦（但在无标签 1% 预算下 `above_unlabeled_1pct=False` 正常放行）——**坚持红线 #3 不换演示样本、照实披露**，正好印证“固定 CERT 阈值不可直接跨平台迁移，必须启用无标签目标域自适应”的论点。
 
 ### 3.4 内部消融、跨域迁移与闭环回放关键结论
 - **消融 U2（会话风险累积净增益）**：`Fusion_noGate` (`PR 0.3280 / R@0.1% 30.66%`) → `+U2 SessionAcc` (**`PR 0.4865 (+15.85 pp) / R@0.1% 51.75% (+21.09 pp)`**) → `+两档硬门控` (**`PR 0.6200 / R@0.1% 57.60%`**)。
@@ -100,7 +115,7 @@
 
 ## 四、给下一个 AI 的 9 条硬约束与踩坑经验（务必遵守！）
 
-1. **防泄露铁律不可破**：绝不在模型特征中引入任何 `eval_*`、`decoy` 字符串特判、作弊关键词（`wikileaks/dropbox/job/keylogging`）或心理表 `psychometric.csv`；每次改代码必须跑通 `.venv\Scripts\python.exe -m pytest tests -q`（42/42 项）。
+1. **防泄露铁律不可破**：绝不在模型特征中引入任何 `eval_*`、`decoy` 字符串特判、作弊关键词（`wikileaks/dropbox/job/keylogging`）或心理表 `psychometric.csv`；每次改代码必须跑通 `.venv\Scripts\python.exe -m pytest tests -q`（**75/75 项**）。
 2. **评测主指标绝不能退回只看 ROC-AUC**：在 `0.258%` 极端稀疏下，必须以 **`PR-AUC`、`R@0.1%`、`R@1%`、冷启动 `Unseen FPR`、`ITAdmin` 运维误拦、`BTCE Pre-Exfil`** 为核心优化目标（`ISFL-AE` 已实证 `ROC-AUC 0.9356` 但 `PR 0.1677 / R@0.1% 2.67%` 的高 AUC 幻觉）。
 3. **坚持“客观平衡 + 不打稻草人”**：所有新基线必须获得对等特征与统一 `val 1%` 阈值校准，并坦诚保留对手领先项（如 `ISFL-AE Seen R@1% = 89.87%`、`IF ROC-AUC = 0.9371`）与我方 4 项真实代价（治理先验元数据、算力开销、老员工个性让渡、跨域 20% 无标签重校准）。
 4. **已验证的失败/调参禁区（避免重复踩坑）**：
@@ -141,8 +156,8 @@
 | 优先级 | 方向 | 具体改动与预期收益 |
 | :---: | --- | --- |
 | **P0（全栈核心）** | **普渡 L0–L2 轻量物理一致性引擎（`HAI 23.05`）+ IT/OT 联动闭环** | 接入 `HAI 23.05`（严格时间因果切分、**严禁 PA**、以 `< 1% FPR / PR-AUC / eTaPR` 评测），训轻量无监督多工段物理一致性模型，并与现有 L3–L5 引擎实现 `SA-ZT` 不断产分级联动与 `IT→DMZ→OT` 跨层强踢 Demo（可选再配 `ICS-Flow` 或 `SWaT` 补强 Modbus 协议双源）。 |
-| **P0（算法跃升）** | **L3–L5 算法跃升 A + B：`M5-DIF` 角色条件化深度联合隔离 + 冷启动贝叶斯收缩个体残差** | ① 将 `M5` 升级为按角色分桶（`ITAdmin` 独立森林 vs 其余角色共享森林）的跨维联合深度隔离层，融合 29 维上下文 + `M3` 因果双图隐状态，预期把 S1 拉至 `45%–55%`、S3 拉至 `95%+`、全量 `PR-AUC` 冲击 **`0.72–0.78`**；② 在 `M3` 角色原型上叠加按历史样本数 $n_u$ 平滑收缩的轻量个体残差，吸收 `ISFL-AE` `89.87%` 已见优势同时保持冷启动 `FPR < 1%`。 |
-| **P1（顶刊压测）** | **`CERT r6.2` 极端稀疏 + 多随机种子 & 对抗韧性套件** | ① 适配 `CERT r6.2`（4,000 人仅 5 内鬼，`0.125%` 稀疏）正面对标 `ISFL-AE` / `BTCE`；② 补齐 3–5 组随机种子 `mean ± std`、训练期 `1%–5%` 恶意投毒曲线与 `GIDS-Eval (EG6)` 掩护边规避压测；③ 按需接入 `LAN` / `2512.18483v1` 官方原仓核心模型类交叉核验。 |
+| **P0（算法跃升 · ✅ 已封板 V2.0）** | **L3–L5 算法跃升 A + B：`m6_joint` 角色条件化跨维联合隔离 + Z 空间经验贝叶斯收缩** | **已全量 2,000 人封板（`f8d4bc4`）**：`PR-AUC 0.6200 → 0.6547 (#1)`、`R@1% 73.81% → 78.60% (#1)`、`ROC 0.9403 (#1)`、`S1 20.4% → 45.3%`、`S3 77.5% → 97.5%`、`S4 99.88%`、`ITAdmin 误拦 0.02% (#1)`、`BTCE 97.87% (46/47 #1)`；`cert_adapter.py` 与 `build_parquet.py` (`asset_id int32`) 已完成 r6.2 代码预留。 |
+| **P1（当前下一主线 · 路线 A）** | **`CERT r6.2`（4,000 人极端稀疏）+ 多种子显著性 & 投毒/对抗压测** | ① 解决 4,000 人规模下 Colab 12.7 GB 内存峰值（当前 2,000 人已 11.0 GB），跑通 `CERT r6.2`（5 内鬼，`0.125%` 极端稀疏）V2.0 + 5 大顶会基线同口径 PK；② 补齐 `r5.2` 全量 3–5 种子 `mean ± std`、训练期 `1%–5%` 投毒注入曲线与 `GIDS-Eval (EG6)` 掩护边规避压测。 |
 | **P2（按需扩展）** | **顶会主干重构 & V2.0 智能体/联邦治理** | ① 可选将 `M3` 升级为 `CAT (NDSS'26)` 异构动态图 + `Facade (USENIX Sec'26)` 难负样本对比；② 可选接入无作弊 `email.csv` 外部附件统计消融；③ V2.0 扩展：`SAGA (NDSS'26)` AI Agent 委托级联撤销 + 课题 3.4 `FIDES` 脱敏旁路 LLM 审计 + `ENTENTE (NDSS'26)` 跨厂区联邦。 |
 
 ---

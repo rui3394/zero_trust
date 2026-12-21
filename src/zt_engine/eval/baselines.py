@@ -848,10 +848,15 @@ def evaluate_baseline_risk(
     }
 
 
-def extract_t01_rows_from_mvp(mvp_metrics: dict[str, Any]) -> dict[str, dict[str, Any]]:
+def extract_t01_rows_from_mvp(
+    mvp_metrics: dict[str, Any],
+    *,
+    label: str | None = None,
+) -> dict[str, dict[str, Any]]:
     """Build comparable summary rows for M3-alone (`2512.18483v1-CausalClean`) and T01 Full."""
     rows: dict[str, dict[str, Any]] = {}
     ab_a = mvp_metrics.get("ablation_a_cert_test_modules", {})
+    version_tag = label or ("T01 V2.0" if "m6_joint" in ab_a else "T01 V1.5.1")
     if "m3_behavior" in ab_a:
         m3 = ab_a["m3_behavior"]
         rows["m3_causal_clean"] = {
@@ -869,7 +874,7 @@ def extract_t01_rows_from_mvp(mvp_metrics: dict[str, Any]) -> dict[str, dict[str
     test_m = mvp_metrics["test"]["malicious_event"]
     rows["t01_full"] = {
         "name": "t01_full",
-        "display_name": "**T01 V1.5.1 (Ours, Full System)**",
+        "display_name": f"**{version_tag} (Ours, Full System)**",
         "test": test_m,
         "test_seen_users": mvp_metrics["test_seen_users"]["malicious_event"],
         "test_unseen_users_cold_start": mvp_metrics["test_unseen_users_cold_start"]["malicious_event"],
@@ -910,7 +915,8 @@ def render_baseline_comparison_md(
         "| Method | ROC-AUC | PR-AUC | R@0.1% | R@0.5% | R@1% | R@5% | @op Recall / FPR | ITAdmin Logon FB | Batch ms/ev |",
         "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
-    order = [k for k in (*ALL_BASELINES, "m3_causal_clean", "t01_full") if k in results]
+    canonical = [k for k in (*ALL_BASELINES, "m3_causal_clean", "t01_full") if k in results]
+    order = canonical + [k for k in results if k not in canonical]
     for k in order:
         r = results[k]
         t = r["test"]
