@@ -1,7 +1,7 @@
-# 阶段二 P1 · `CERT r6.2` 实验设计审核包（v2 · 审核意见已落实，待复核）
+# 阶段二 P1 · `CERT r6.2` 实验设计审核包（v2.1 · 复核通过；全量在分支上跑，验收清单见第 14 节）
 
-> **用途**：v1 经审核员逐行核查后的修订版。4 项 P0、4 项 P1、4 项 P2 全部改完并有单测覆盖，8 个待定问题按裁决落实。**本版仍不合并 `main`、不做任何全量运行**，等审核员复核后再上全量。
-> **版本**：分支 `p1-cert-r62`（标签 `p1-r62-review-v2` = 审核意见修订版；`p1-r62-review-v2.1` = v2 + 裁决 9 的记录与一项只记录、不改行为的统计；v1 = `p1-r62-review-v1`）。本地已验证的范围见第 10 节；任何 r6.2 全量数字都**还没有**。
+> **用途**：v1 经审核员逐行核查后的修订版（v2），复核后补入裁决 9–11 与只记录、不改行为的统计（v2.1）。4 项 P0、4 项 P1、4 项 P2 全部改完并有单测覆盖，11 条裁决全部落实；v2.1 的 diff 已复核为「纯观测记录与文档补充，未改动任何算子行为」。**按裁决 11，全量实跑在分支 `p1-cert-r62` 上进行，`main` 保持封板基线，回归门通过 + 第 14 节验收通过后一次性合并。**
+> **版本**：分支 `p1-cert-r62`。全量运行的代码状态 = 标签 `p1-r62-review-v2.1`（`bed0a9c`）；此后分支上只有文档改动（`git diff --stat p1-r62-review-v2.1..p1-cert-r62` 可核）。历史：`p1-r62-review-v2` = 审核意见修订版，`p1-r62-review-v1` = 初版。本地已验证的范围见第 10 节；任何 r6.2 全量数字都**还没有**。
 > **配套阅读**：[HANDOVER_PHASE1_MVP.md](HANDOVER_PHASE1_MVP.md)（3.6 / 6.3 节与第四节硬约束）、[MVP_REPORT.md](MVP_REPORT.md) 第 7 节。
 
 ---
@@ -142,21 +142,21 @@ train 2010-01…10 / val 2010-11…12 / test 2011-01…05，测试期只含 S2 /
 
 ---
 
-## 8. 验收清单（v1 的 11 项；「现状」为 v2 落实后的状态，待复核签字）
+## 8. 验收清单（v1 的 11 项；复核已通过，合并前的全量实跑验收见第 14 节）
 
 | # | 检查项 | 现状（v2） | 结论 |
 | --- | --- | --- | --- |
-| 1 | 切分严格时间因果、无重叠；val 0 正例；test 覆盖全部 161 条；全方法共用 | 数据核对通过（第 3.1 节，人数已更正）；`assert_strict_ordering` | 待复核 |
-| 2 | 训练 / 校准不读攻击标签；融合律与阈值只用良性验证行 | 第 4 节 #1–#4 | 待复核 |
-| 3 | 无作弊词、无 `eval_*` 特征、无未来信息 | 第 4 节 #5–#6 | 待复核 |
-| 4 | 冷启动留出与标签无关，且逐种子记录内鬼归属 | 第 3.1 节；`run_seeds_cert.py collect` | 待复核 |
-| 5 | 基线对等：同切分 / 同特征边界 / 无监督 / 同阈值口径；不删对手领先项 | 第 5.2 节 | 待复核 |
-| 6 | 评价指标预先指定，主次分明，口径（oracle 阈值 vs 验证集阈值）不混用 | 第 6 节（六个主指标已预登记） | 待复核 |
-| 7 | 统计方案：3 种子 mean ± std；配对 bootstrap CI；DeLong | 第 7 节 E2 / E3；Holm 两族、平局双侧 `p_gap`、以内鬼为单元（第 13 节 P0-1 / P1-3） | 待复核 |
-| 8 | 投毒 / 规避的威胁模型定义清楚、可复现、基线同流 | 第 7 节 E4 / E5；`evade:*` 复用 `clean` 模型、slow 不跨月（第 13 节 P0-2 / P1-2） | 待复核 |
-| 9 | 披露项完整（切分调整、CMP2946、S5、4 名内鬼、M3 不可逐位复现） | 第 9 节 | 待复核 |
-| 10 | 回归门先于任何 r6.2 运行；失败即停 | 第 7 节 E7 | 待复核 |
-| 11 | 第 12 节的待定问题已有裁决 | **8 条裁决全部落实**，逐条见第 12 节 | 待复核 |
+| 1 | 切分严格时间因果、无重叠；val 0 正例；test 覆盖全部 161 条；全方法共用 | 数据核对通过（第 3.1 节，人数已更正）；`assert_strict_ordering` | 已复核 |
+| 2 | 训练 / 校准不读攻击标签；融合律与阈值只用良性验证行 | 第 4 节 #1–#4 | 已复核 |
+| 3 | 无作弊词、无 `eval_*` 特征、无未来信息 | 第 4 节 #5–#6 | 已复核 |
+| 4 | 冷启动留出与标签无关，且逐种子记录内鬼归属 | 第 3.1 节；`run_seeds_cert.py collect` | 已复核 |
+| 5 | 基线对等：同切分 / 同特征边界 / 无监督 / 同阈值口径；不删对手领先项 | 第 5.2 节 | 已复核 |
+| 6 | 评价指标预先指定，主次分明，口径（oracle 阈值 vs 验证集阈值）不混用 | 第 6 节（六个主指标已预登记） | 已复核 |
+| 7 | 统计方案：3 种子 mean ± std；配对 bootstrap CI；DeLong | 第 7 节 E2 / E3；Holm 两族、平局双侧 `p_gap`、以内鬼为单元（第 13 节 P0-1 / P1-3） | 已复核 |
+| 8 | 投毒 / 规避的威胁模型定义清楚、可复现、基线同流 | 第 7 节 E4 / E5；`evade:*` 复用 `clean` 模型、slow 不跨月（第 13 节 P0-2 / P1-2） | 已复核 |
+| 9 | 披露项完整（切分调整、CMP2946、S5、4 名内鬼、M3 不可逐位复现） | 第 9 节 | 已复核 |
+| 10 | 回归门先于任何 r6.2 运行；失败即停 | 第 7 节 E7 | 已复核 |
+| 11 | 第 12 节的待定问题已有裁决 | **11 条裁决全部落实**，逐条见第 12 节 | 已复核 |
 
 ---
 
@@ -172,6 +172,7 @@ train 2010-01…10 / val 2010-11…12 / test 2011-01…05，测试期只含 S2 /
 8. **投毒威胁模型的边界**：只考虑「本人训练期事件 → 本人攻击内容」与全局污染两种；不考虑投毒验证集、不考虑对抗性优化、不考虑冷启动内鬼（无训练足迹）。ρ 以本人训练期事件数为基准（裁决 6）。
 9. **EG6 规避保持回答键**：keyed 事件仍是正例，掩护行是负例；slow 模式下，某个月放不下一天一件时取能放进**该月**的最大步长（不小于一分钟）。
 10. **慢速规避的残留相邻对**：步长 ≠ U2 实际看到的相邻间隔：每个事件保留自己的钟点，钟点回绕（深夜事件后面跟一个清晨事件）会让个别相邻对仍落在重置窗口内。按时间排序的 157 个相邻 keyed 事件对里，规避前有 141 对（90%）在 4 h 窗口内，规避后剩 **3 对（2%）**：S1 一对（56 min）、S2 两对（9 min、0 min；S2 本来就是 23 天的长战役）。这三对是 U2 仍可跨事件累积的全部余地，照实披露；算子的记录逐内鬼与合计给出「重置窗口内的相邻对：前 / 后」，对抗结果表里有专门一节。
+11. **seed 42 下四名可观测内鬼全部是已见用户**：用引擎的切分函数在真实流上算出，`ACM2278 / CMP2946 / PLJ1771 / CDE1846` 都不在冷启动留出集里（400 人），所以主运行的冷启动内鬼数为 0；冷启动内鬼的结果取决于其他种子是否把某名内鬼抽进留出集（逐种子记录，见 E3）。
 
 ---
 
@@ -212,7 +213,7 @@ Colab 一键脚本：[notebooks/colab_t4_full_r62.ipynb](notebooks/colab_t4_full
 
 ---
 
-## 12. 审核裁决（8 条，已全部落实）
+## 12. 审核裁决（11 条，已全部落实）
 
 | # | 问题 | 裁决 | 落实 |
 | --- | --- | --- | --- |
@@ -225,6 +226,8 @@ Colab 一键脚本：[notebooks/colab_t4_full_r62.ipynb](notebooks/colab_t4_full
 | 7 | 副协议 A | **推迟到附录** | Notebook 默认 `RUN_CALENDAR_A = False`；第一版全量不跑 |
 | 8 | 消融 B | 协议 B 下**跳过**（`--skip-ablation-b`），并用数据证明是空操作 | 两个 r6.2 配置 `run_ablation_b: false`；第 4 节用「训练期 keyed = 0」的数据事实证明 |
 | 9 | slow 的作用范围（复核时提出） | **全员留在原自然月**，无需改回只限离职账号：**审核裁决 9（已确认）**：全员留在原自然月，不只约束离职账号。LDAP 月度快照同时决定 `role / functional_unit / supervisor / ldap_active`，这样既封死离职账号的缺席连击 ≥ 2 伪触发，也消除了在职账号跨月换岗 / 换主管 / 次月离职的属性错配，威胁模型对称且干净。 | 设计不变；算子记录新增「重置窗口内的相邻对：前 / 后」的逐内鬼与合计统计，`collect` 出一节（第 7 节、第 9 节第 10 条） |
+| 10 | 慢速规避残留的 3 / 157 相邻对（复核时提出） | **照实披露、算子不改、不加新变体**：141 → 3 已打散 97.9% 的会话内相邻对，其中 2 对落在控制面盲区 S2；可观测场景 S1 / S3 / S4 只剩 S1 跨零点回绕的 1 对（56 min）。强行挪钟点会反过来篡改 `hour_of_day` / `is_off_hours`，引入新的时序伪影；照实披露最经得起审稿人检验 | 设计不变；披露在第 9 节第 10 条；算子记录逐次给出这对计数 |
+| 11 | 合并时机 | **先在分支 `p1-cert-r62`（`p1-r62-review-v2.1`）上直接跑全量**；`main`（`39f35f1`）保持已封板 V2.0 的纯净基线；回归门通过 + 全量实跑验收后一次性合并，同时把 notebook 的 `BRANCH` 切回 `'main'` | 第 14 节的全量实跑验收清单（期望值已预先算好）；HANDOVER 6.3 与模板 D |
 
 ---
 
@@ -248,6 +251,8 @@ Colab 一键脚本：[notebooks/colab_t4_full_r62.ipynb](notebooks/colab_t4_full
 
 ### 裁决 9 之后的补充（v2.1，只记录、不改行为）
 
+审核员复核 v2..v2.1 的结论：「纯观测记录与文档补充，未改动任何算子行为」。
+
 | 项 | 改动 | 验证 |
 | --- | --- | --- |
 | 慢速规避的会话关联统计 | `evade_slow` 的记录逐内鬼与合计给出「重置窗口内的相邻 keyed 对：前 / 后」（窗口取 `session_risk.reset_gap_sec`）；`collect` 新增一节「Slow evasion: in-month steps and session linkage」。算子的操纵逻辑一字未动 | `test_slow_evasion_counts_the_pairs_the_session_accumulator_can_still_bridge`（钟点回绕留下一对、窗口取自配置）、突发 → 0、月内压缩 → 0、端到端结果表 |
@@ -260,3 +265,61 @@ Colab 一键脚本：[notebooks/colab_t4_full_r62.ipynb](notebooks/colab_t4_full
 | P2-2 | 敏感性的三步写同一个日志（`'w'` 互相覆盖） | Notebook 改为 `sensitivity_{plan,run,collect}_r62.log` |
 | P2-3 | 拼写 `positivitives` | 已改 |
 | P2-4 | 审核包 §1 的 Unseen FPR 0.98% → 1.09% | 本文件 §1 |
+
+---
+
+## 14. 全量实跑验收清单（合并 `main` 的前提；在任何全量数字出现之前预登记）
+
+> 裁决 11：先在分支 `p1-cert-r62` 上跑全量（运行的代码状态 = 标签 `p1-r62-review-v2.1`，`bed0a9c`；此后分支上只有文档改动），回归门通过 + 本清单逐项通过后，一次性合并进 `main`（同时把三份 notebook 的 `BRANCH` 改回 `'main'`）。
+> 口径：本清单只验**有效性与完整性**——协议、切分、计数、产物齐全、无泄露标志；**不以成绩好坏作为通过条件**。H1 成立与否由主表与显著性表回答，照实写进报告；合并的是代码与流程，不是结论。
+
+期望值由引擎自己的切分函数（`held_out_users` + `make_strict_temporal_split`）在真实 r6.2 canonical 流上算出（seed 42；只读数据、不训练）。
+
+### A. 回归门（E7，先于一切）
+
+| 检查 | 通过条件 |
+| --- | --- |
+| `outputs/regress_r52_v20/` | `compare_metrics.py` 退出码 0（封板 r5.2 检查点重打分：实数差 ≤ 1e-4、计数差 ≤ 2） |
+| `[mem]` 探针 | prepare / 拟合 / 打分各阶段峰值都记录下来；Colab 上打分阶段 < 12,000 MB 才继续（服务器 80 GB 不设限） |
+
+### B. 主运行（E1：`outputs/colab_t4_full_r62_v20/mvp_metrics.json`）
+
+| 键 | 期望值 |
+| --- | --- |
+| `splits.dropped_after_test_window` | 20 |
+| `splits.train.events` / `users` | **1,959,220** / 3,600 |
+| `splits.val.events` / `users` / `val_positives` | **789,248** / 3,518 / **0** |
+| `splits.test.events` / `users` | **4,065,121** / 3,867 |
+| `splits.unseen_users` | 400（角色分层：tier 0–5 分别 10 / 18 / 196 / 41 / 42 / 93） |
+| `test.malicious_event.positives` | **161** |
+| `splits.test_insiders` | seen = 全部 4 名（代码 `64` = S1 `ACM2278`、`815` = S2 `CMP2946`、`2987` = S3 `PLJ1771`、`676` = S4 `CDE1846`），unseen = []；`unseen_insiders` = 0 |
+| `per_scenario` 的事件数 | S1 15 / S2 70 / S3 12 / S4 64（S1+S3+S4 = 91；S3 的 2 条记在借用账号 `HIS1706` 下） |
+| `hard_gates` | `enabled` 清单与每条门的 `benign_val_rate`（≤ 0.05%）已记录；被禁的门连同其良性验证率在 `disabled_benign_val_rate` 里 |
+| `thresholds` | 全部为有限数 |
+| 消融 | 有 A / U2 / C；**没有** `ablation_b_purge_train_malicious`（协议 B 关闭，裁决 8） |
+| 内存 | `peak_memory_mb` 与 `memory_timeline` 完整 |
+
+### C. 基线（`baseline_comparison.json`）
+
+- `baselines` 含 5 个：`isolation_forest / gids_lite / deeplog / isfl_ae / lan_unsup`（另有两行参照 `t01_full`、`m3_causal_clean`）。
+- `meta.test_events == 4,065,121`、`meta.test_positives == 161`、`meta.seed == 42`、`meta.unseen_users == 400`。
+- 每个基线：`threshold_at_val_1pct_fpr` 有限；`test.roc_auc / pr_auc / recall_at_fpr_0.001 / 0.005 / 0.01 / 0.05` 有限；`per_scenario` 有 S1–S4。
+- `test_scores_<baseline>.parquet` 5 个 + `test_scores_t01.parquet`，行数一致（`significance_cert.py` 会校验是同一套测试事件）。
+
+### D. 显著性（E2：`significance.{json,md}`）
+
+- 主块：`events == 4,065,121`、`positives == 161`；`holm.p_gap` 有 30 个键（5 基线 × 6 指标），`holm.delong` 5 个键。
+- 剔除块 `excluding_scenario_2`：`positives == 91`、`events == 4,065,051`、`scenario == 2`，同样两个 Holm 族。
+- `significance.md`：`p_DeLong raw / Holm` 列只出现在两处 ROC 表；★ 只出现在校正后 p < 0.05 的格子里。
+
+### E. 可选套件（跑了就验，没跑不算失败）
+
+| 套件 | 通过条件 |
+| --- | --- |
+| 多种子（E3） | `seeds_r62_v20/seed{42,2025,3407}/` 各有 `mvp_metrics.json`（seed 42 带 `REUSED_FROM.txt`，指向主运行）；每个种子 `splits.test.events == 4,065,121`、positives 161、`unseen_users == 400`；每个种子有 `baseline_comparison.json` 且含 `isolation_forest` 与 `isfl_ae`；`seed_statistics.json` 的 `seeds == [42, 2025, 3407]`、`paired_baselines` 含两者；逐种子 `test_insiders` 记录完整 |
+| 对抗（E4 / E5） | `adversarial_r62_v20/`：`clean` 存在且 `clean/` 下四个拟合产物齐全；每个 `evade:*` 的 `model_fit` 为复用 `clean`、三个方法的 `fit_seconds` 为空；`evade:slow` 的 `pairs_within_session_reset == {total 157, before 141, after 3}`；每个 `poison:*` 的 `insiders` 为 4 名已见测试内鬼（seed 42 下 4 名全部已见），各条件的 `positives` 仍为 161 |
+| 敏感性（E6） | `sens_r62_v20/sensitivity.json`：所跑类别的 `pending == []`，每个点的 `positives == 161` |
+
+### F. 验收之后
+
+结果回写 MVP_REPORT 第 7 节与论文表格 → 合并 `main`（`--no-ff`）→ 三份 notebook 的 `BRANCH` 改回 `'main'` → 打封板标签。
