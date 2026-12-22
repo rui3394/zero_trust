@@ -124,6 +124,17 @@ def test_plan_moves_one_knob_per_point_and_refuses_misclassified_ones(corpus: Pa
         driver.command_run(SimpleNamespace(root=tmp_path / "nowhere", base_dir=corpus, only=None, skip_ablation_b=True, checkpoint=None))
 
 
+def test_only_takes_the_short_class_names_the_usage_line_spells(monkeypatch) -> None:
+    """`--only eval|fit` is what the documentation and the notebooks say; the plan spells the classes out."""
+    driver = _driver()
+    for given, expected in (("eval", "eval_time"), ("fit", "fit_time"), ("eval_time", "eval_time"), ("fit_time", "fit_time")):
+        monkeypatch.setattr(sys, "argv", ["run_sensitivity_cert.py", "run", "--root", "outputs/sens", "--only", given])
+        assert driver.parse_args().only == expected
+    monkeypatch.setattr(sys, "argv", ["run_sensitivity_cert.py", "run", "--root", "outputs/sens", "--only", "evaluation"])
+    with pytest.raises(SystemExit):  # the notebook would stop here instead of running every point
+        driver.parse_args()
+
+
 def test_default_recalibration_is_bit_identical_and_training_knobs_are_refused(corpus: Path) -> None:
     driver = _driver()
     reference, checkpoint = _reference(corpus)
@@ -169,5 +180,6 @@ def test_eval_worker_fit_point_and_collect(corpus: Path) -> None:
     assert table["rows"]["models.m5_context.tail_start"]["class"] == "fit_time"
     text = (root / "sensitivity.md").read_text(encoding="utf-8")
     assert "**0.01** (default)" in text and "| 0.05 |" in text and "| 300 |" in text and "| 1.5 |" in text
-    assert "| value | roc_auc | pr_auc |" in text and "itadmin_cross_host_logon_fb" in text
+    assert "| value | pr_auc | recall_at_fpr_0.001 |" in text and "itadmin_cross_host_logon_fb" in text  # the six primary metrics first
+    assert driver.TABLE[:6] == driver.PRIMARY and text.index("| pr_auc |") < text.index("| roc_auc |")
     assert (root / "sensitivity.png").exists()

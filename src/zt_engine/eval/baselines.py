@@ -15,8 +15,10 @@ users, zero-cheat-word causal context, and val-calibrated 1% FPR operating thres
 from __future__ import annotations
 
 import gc
+import pickle
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -148,14 +150,43 @@ class CausalTabularEncoder:
 # ---------------------------------------------------------------------------
 # Baseline 1: IsolationForest (Classical Unsupervised Benchmark)
 # ---------------------------------------------------------------------------
+@dataclass
+class IsolationForestFit:
+    """The fitted IsolationForest of `run_isolation_forest`, kept so that another test stream can be scored by it."""
+
+    model: IsolationForest
+
+    def save(self, path: str | Path) -> None:
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        with Path(path).open("wb") as handle:
+            pickle.dump(self, handle)
+
+    @classmethod
+    def load(cls, path: str | Path) -> "IsolationForestFit":
+        with Path(path).open("rb") as handle:
+            fit = pickle.load(handle)
+        assert isinstance(fit, cls)
+        return fit
+
+    def score(self, x_all: np.ndarray) -> np.ndarray:
+        """Chunked scoring keeps memory bounded on 3.5M rows (the per-row result does not depend on the chunking)."""
+        risk = np.empty(len(x_all), dtype=np.float64)
+        chunk = 250_000
+        for start in range(0, len(x_all), chunk):
+            end = min(start + chunk, len(x_all))
+            risk[start:end] = -self.model.score_samples(x_all[start:end])
+        return risk
+
+
 def run_isolation_forest(
     prepared: PreparedData,
     x_all: np.ndarray,
     *,
     seed: int = 42,
     max_fit_rows: int = 120_000,
-) -> tuple[np.ndarray, float, float]:
-    """Fit IsolationForest on train rows; return (risk_all, fit_s, score_s)."""
+    return_fit: bool = False,
+) -> tuple[np.ndarray, float, float] | tuple[np.ndarray, float, float, IsolationForestFit]:
+    """Fit IsolationForest on train rows; return (risk_all, fit_s, score_s[, fit])."""
     train_idx = prepared.splits.train.index.to_numpy()
     rng = np.random.RandomState(seed)
     if len(train_idx) > max_fit_rows:
@@ -173,15 +204,11 @@ def run_isolation_forest(
     model.fit(x_all[fit_idx])
     fit_s = time.perf_counter() - t0
 
+    fit = IsolationForestFit(model)
     t1 = time.perf_counter()
-    # Chunked scoring keeps memory bounded on 3.5M rows.
-    risk = np.empty(len(x_all), dtype=np.float64)
-    chunk = 250_000
-    for start in range(0, len(x_all), chunk):
-        end = min(start + chunk, len(x_all))
-        risk[start:end] = -model.score_samples(x_all[start:end])
+    risk = fit.score(x_all)
     score_s = time.perf_counter() - t1
-    return risk, fit_s, score_s
+    return (risk, fit_s, score_s, fit) if return_fit else (risk, fit_s, score_s)
 
 
 # ---------------------------------------------------------------------------
@@ -368,6 +395,80 @@ def _label_codes(values: pd.Series) -> tuple[np.ndarray, np.ndarray]:
     return codes.astype(np.int64), labels.astype(object)
 
 
+@dataclass
+class IsflAeFit:
+    """What the two-stage ISFL-AE keeps after training: the shared auto-encoder, the per-user decoders and the trained users.
+
+    The adversarial suite saves it under its `clean` condition, so that the test-time evasion conditions
+    score the same fitted model instead of a fresh (and, being neural, noisy) retrain.
+    """
+
+    ae: _Stage1AE
+    user_dec: _BatchedPerUserDecoders
+    train_users: list[str]
+
+    def save(self, path: str | Path) -> None:
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        torch.save(
+            {
+                "in_dim": int(self.user_dec.b2.shape[1]), "train_users": [str(user) for user in self.train_users],
+                "ae": self.ae.state_dict(), "user_dec": self.user_dec.state_dict(),
+            },
+            Path(path),
+        )
+
+    @classmethod
+    def load(cls, path: str | Path, *, device_name: str = "auto") -> "IsflAeFit":
+        device = resolve_device(device_name)
+        state = torch.load(Path(path), map_location=device, weights_only=False)
+        in_dim = int(state["in_dim"])
+        ae = _Stage1AE(in_dim).to(device)
+        ae.load_state_dict(state["ae"])
+        user_dec = _BatchedPerUserDecoders(len(state["train_users"]), 32, 32, in_dim).to(device)
+        user_dec.load_state_dict(state["user_dec"])
+        ae.eval()
+        user_dec.eval()
+        return cls(ae=ae, user_dec=user_dec, train_users=[str(user) for user in state["train_users"]])
+
+    def user_ids(self, ctx: pd.DataFrame) -> np.ndarray:
+        """Row-wise decoder ids for a context frame: trained users -> their decoder, everybody else -> the shared one."""
+        subject_code, subject_label = _label_codes(ctx["subject_id"])
+        return _isfl_user_ids(subject_code, subject_label, self.train_users)
+
+
+def _isfl_user_ids(subject_code: np.ndarray, subject_label: np.ndarray, train_users: list[str]) -> np.ndarray:
+    """Row-wise decoder id of an ISFL-AE fit: the trained user's index, -1 for everybody else (the shared decoder)."""
+    user_to_id = {user: i for i, user in enumerate(train_users)}
+    lookup = np.full(len(subject_label), -1, dtype=np.int64)
+    for code, label in enumerate(subject_label):
+        if str(label) in user_to_id:
+            lookup[code] = user_to_id[str(label)]
+    return np.where(subject_code >= 0, lookup[np.clip(subject_code, 0, None)], -1)
+
+
+def score_isfl_ae(fit: IsflAeFit, x_all: np.ndarray, uid_all: np.ndarray, *, device_name: str = "auto") -> np.ndarray:
+    """Reconstruction error of every row: seen users through their dedicated Stage-2 decoder, the rest through the shared one."""
+    device = resolve_device(device_name)
+    ae, user_dec = fit.ae.to(device).eval(), fit.user_dec.to(device).eval()
+    risk = np.empty(len(x_all), dtype=np.float64)
+    eval_bs = 16_384 if device.type == "cuda" else 4_096
+    with torch.inference_mode():
+        for s in range(0, len(x_all), eval_bs):
+            e = min(s + eval_bs, len(x_all))
+            xb = torch.from_numpy(x_all[s:e]).to(device)
+            ub_np = uid_all[s:e]
+            zb = ae.encoder(xb)
+            recon = ae.decoder(zb)  # fallback for unseen users (uid == -1)
+            seen_mask = ub_np >= 0
+            if np.any(seen_mask):
+                sm = torch.from_numpy(seen_mask).to(device)
+                ub_seen = torch.from_numpy(ub_np[seen_mask]).to(device)
+                recon[sm] = user_dec(zb[sm], ub_seen)
+            err = ((recon - xb) ** 2).mean(dim=-1)
+            risk[s:e] = err.cpu().numpy()
+    return risk
+
+
 def run_isfl_ae(
     prepared: PreparedData,
     x_all: np.ndarray,
@@ -377,11 +478,12 @@ def run_isfl_ae(
     stage1_epochs: int = 10,
     stage2_epochs: int = 8,
     batch_size: int = 2048,
-) -> tuple[np.ndarray, float, float]:
+    return_fit: bool = False,
+) -> tuple[np.ndarray, float, float] | tuple[np.ndarray, float, float, IsflAeFit]:
     """Faithful 2-stage ISFL-AE (TIFS 2026): Stage-1 shared 128-64-32 AE + Stage-2 per-user decoders.
 
     Unseen cold-start users lack a dedicated Stage-2 decoder (as noted in ISFL-AE Sec V) and fall
-    back to the Stage-1 shared decoder.
+    back to the Stage-1 shared decoder. With `return_fit` the fitted state is a fourth return value.
     """
     torch.manual_seed(seed)
     np.random.seed(seed)
@@ -390,12 +492,7 @@ def run_isfl_ae(
     train_idx = prepared.splits.train.index.to_numpy()
     subject_code, subject_label = _label_codes(ctx["subject_id"])
     train_users = sorted(str(subject_label[c]) for c in np.unique(subject_code[train_idx]) if c >= 0)
-    user_to_id = {u: i for i, u in enumerate(train_users)}
-    lookup = np.full(len(subject_label), -1, dtype=np.int64)
-    for code, label in enumerate(subject_label):
-        if str(label) in user_to_id:
-            lookup[code] = user_to_id[str(label)]
-    uid_all = np.where(subject_code >= 0, lookup[np.clip(subject_code, 0, None)], -1)
+    uid_all = _isfl_user_ids(subject_code, subject_label, train_users)
     uid_train = uid_all[train_idx]
     x_train = x_all[train_idx]
 
@@ -473,30 +570,13 @@ def run_isfl_ae(
     fit_s = time.perf_counter() - t0
 
     # Inference: seen users -> dedicated Stage-2 decoder; unseen cold-start -> Stage-1 shared decoder.
+    fit = IsflAeFit(ae=ae, user_dec=user_dec, train_users=train_users)
     t1 = time.perf_counter()
-    ae.eval()
-    user_dec.eval()
-    risk = np.empty(len(x_all), dtype=np.float64)
-    eval_bs = 16_384 if device.type == "cuda" else 4_096
-    with torch.inference_mode():
-        for s in range(0, len(x_all), eval_bs):
-            e = min(s + eval_bs, len(x_all))
-            xb = torch.from_numpy(x_all[s:e]).to(device)
-            ub_np = uid_all[s:e]
-            zb = ae.encoder(xb)
-            recon = ae.decoder(zb)  # fallback for unseen users (uid == -1)
-            seen_mask = ub_np >= 0
-            if np.any(seen_mask):
-                sm = torch.from_numpy(seen_mask).to(device)
-                ub_seen = torch.from_numpy(ub_np[seen_mask]).to(device)
-                recon[sm] = user_dec(zb[sm], ub_seen)
-            err = ((recon - xb) ** 2).mean(dim=-1)
-            risk[s:e] = err.cpu().numpy()
+    risk = score_isfl_ae(fit, x_all, uid_all, device_name=device_name)
     score_s = time.perf_counter() - t1
-    del ae, shared_small, user_dec
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
-    return risk, fit_s, score_s
+    return (risk, fit_s, score_s, fit) if return_fit else (risk, fit_s, score_s)
 
 
 # ---------------------------------------------------------------------------

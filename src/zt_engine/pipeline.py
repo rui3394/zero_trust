@@ -673,6 +673,15 @@ class TrustPipeline:
             m3.device = next(m3.net.parameters()).device
         return pipe
 
+    def attach(self, prepared: PreparedData) -> TrustPipeline:
+        """Point a loaded pipeline at a freshly prepared stream: the next evaluation scores that stream in place.
+
+        The fitted models and thresholds are untouched - this is how a stream that differs from the
+        fitted one at test time only (an evasion condition) is scored by the very same model.
+        """
+        self._ctx_frame, self._ctx_scored = prepared.ctx, None
+        return self
+
 
 def evaluate_split(scored: pd.DataFrame, thresholds: dict[str, float], *, rows: np.ndarray | None = None) -> dict[str, Any]:
     """Low-FPR metrics (risk score) + operational metrics at the val-calibrated block threshold.

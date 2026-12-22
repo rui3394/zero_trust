@@ -250,7 +250,7 @@ def test_lead_time_and_scenario_recall_enumerate_scenario_five_and_credit_impers
 
 
 # --------------------------------------------------------------------------- configuration
-NON_ALGORITHM_SECTIONS = {"project", "raw_data", "processed_data", "mvp_sampling", "split", "outputs"}
+NON_ALGORITHM_SECTIONS = {"project", "raw_data", "processed_data", "mvp_sampling", "split", "outputs", "evaluation"}
 
 
 def _load(name: str) -> dict:
@@ -265,13 +265,17 @@ def _load(name: str) -> dict:
         ("colab_t4_full_r62_calendar.yaml", "colab_t4_full.yaml"),
     ],
 )
-def test_r62_configs_differ_from_the_sealed_v20_only_in_paths_and_split(name: str, base_name: str) -> None:
+def test_r62_configs_differ_from_the_sealed_v20_only_in_paths_split_and_the_ablation_switch(name: str, base_name: str) -> None:
     config, base = _load(name), _load(base_name)
     assert set(config) == set(base)
     assert {k for k in config if config[k] != base[k]} <= NON_ALGORITHM_SECTIONS
     assert config["raw_data"]["cert_dataset_tag"] == "6.2" and config["raw_data"]["cert_r52_dir"] == "datasets/cert_r6.2"
     assert config["fusion"]["mode"] == "noisy_or" and config["training"]["purge_train_malicious"] is False
     assert config["project"]["seed"] == 42 and config["split"]["unseen_user_ratio"] == base["split"]["unseen_user_ratio"]
+    # Review ruling 8: on protocol B the purge ablation purges nothing (0 answer-keyed events in the train period), so
+    # it is switched off; on protocol A (the r5.2 calendar, whose train period holds the 2010 attacks) it stays on.
+    protocol_b = config["split"]["val"] == ["2010-06-01", "2010-07-31"]
+    assert config["evaluation"]["run_ablation_b"] is (not protocol_b)
 
 
 def test_r62_outputs_never_collide_with_each_other_or_with_the_sealed_runs() -> None:

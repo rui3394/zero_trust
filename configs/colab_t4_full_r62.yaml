@@ -111,7 +111,11 @@ training:
   purge_train_malicious: false
 
 evaluation:
-  run_ablation_b: true
+  # Protocol B (month-boundary split): all 161 answer-keyed events lie in 2011-03..05 and the train
+  # period (2010-01..05) holds 0 of them, so Ablation B (the Clean-Baseline refit with
+  # `purge_train_malicious: true`) would purge nothing and only re-measure training noise. Skipped
+  # here (review ruling 8); the purge ablation keeps its meaning in the r5.2 / protocol A runs.
+  run_ablation_b: false
 
 policy:
   # SA-ZT consequence guard (asset-name agnostic): a read-only access on the subject's own

@@ -20,12 +20,17 @@ reference (`bayesian_shrinkage.trim_q = 0.95`): a curve through 1, 2, 5, 10% cro
 
 Evasion - GIDS-Eval EG6 (cover / slow): at test time the attack is made to look like routine work.
 * `slow`: an insider's keyed events are spread one per step (a day by default) at their own clock
-  times, so nothing bursts; a campaign that would outrun the test period gets the largest step
-  that fits.
+  times, so nothing bursts. Every event stays inside the calendar month it happened in - LDAP
+  attributes are monthly roster facts and the roster-absent streak counts months, so an event moved
+  into another month would carry stale attributes or, for a departed account, light the
+  departed-account gate without any evasion having happened. A month that cannot hold its events a
+  step apart takes the largest spacing that fits.
 * `cover`: events copied from the same account's benign test-period rows are inserted around every
-  keyed event (minutes before and after), so the keyed events are a minority of their window.
+  keyed event (minutes before and after), so the keyed events are a minority of their window; the
+  copies stay inside the keyed event's month and the test period.
 The answer key is kept: the keyed events are the same positives, only their times change, and the
-cover rows are negatives - which is what the attacker wants them to be.
+cover rows are negatives - which is what the attacker wants them to be. Evasion changes the test
+period only, so the models fitted on the clean stream are re-scored, never re-trained.
 """
 
 from __future__ import annotations
@@ -91,11 +96,10 @@ def poison_seen_insiders(frame: pd.DataFrame, config: dict[str, Any], ratio: flo
     rng = np.random.RandomState(seed)
     insider = insider_identity(frame)
     subject = frame["subject_id"].astype(str).to_numpy()
-    malicious = frame["eval_is_malicious_event"].to_numpy(dtype=bool)
     carriers_all = _train_benign_mask(frame, config)
     record: dict[str, Any] = {"mode": "seen_insiders", "ratio": ratio, "insiders": {}}
     for user in seen_test_insiders(frame, config):
-        pool = frame[malicious & (insider == user)]
+        pool = frame[keyed_test_mask(frame, config) & (insider == user)]  # the test-period attack being rehearsed
         rows = np.flatnonzero(carriers_all & (subject == user))
         count = int(round(ratio * len(rows)))
         if len(pool) and count:
@@ -122,7 +126,15 @@ def poison_global(frame: pd.DataFrame, config: dict[str, Any], ratio: float, *, 
 
 
 def evade_slow(frame: pd.DataFrame, config: dict[str, Any], *, step: str = "1D") -> dict[str, Any]:
-    """Spread every test insider's keyed events one per `step` at their own clock times (in place)."""
+    """Spread every test insider's keyed events one per `step` at their own clock times (in place).
+
+    Every event stays inside the calendar month it happened in. A row's LDAP attributes are monthly
+    roster facts (activity, role, domain, supervisor) and the roster-absent streak counts months, so
+    an event moved into another month would carry stale attributes - or, for an account that has
+    left, walk the absent streak into its second month and light the departed-account hard gate for
+    an evasion that never happened. A month that cannot hold its events a step apart takes the
+    largest spacing that fits (never less than a minute).
+    """
     gap = pd.Timedelta(step)
     keyed = keyed_test_mask(frame, config)
     insider = insider_identity(frame)
@@ -132,25 +144,39 @@ def evade_slow(frame: pd.DataFrame, config: dict[str, Any], *, step: str = "1D")
         rows = np.flatnonzero(keyed & (insider == user))
         rows = rows[np.argsort(ts.iloc[rows].to_numpy(), kind="mergesort")]
         times = pd.DatetimeIndex(ts.iloc[rows].to_numpy()).astype("datetime64[ns]")
-        entry: dict[str, Any] = {"events": int(len(rows))}
-        if len(rows) >= 2:
-            clock = times - times.normalize()  # each event keeps its own time of day
-            # The last event must stay inside the test period: one step per event, as long as it fits.
-            room = (_test_end(config) - pd.Timedelta(seconds=1) - times[0].normalize() - clock.max()) / (len(rows) - 1)
+        months = times.to_period("M")
+        entry: dict[str, Any] = {"events": int(len(rows)), "months": int(months.nunique())}
+        moved = times.asi8.copy()
+        spacings: dict[str, float] = {}
+        for month in months.unique():  # in chronological order
+            part = np.flatnonzero(months == month)
+            own = times[part]
+            if len(part) < 2:
+                continue
+            clock = own - own.normalize()  # each event keeps its own time of day
+            # The last event must stay inside its own month and the test period: one step per event, as long as it fits.
+            limit = min((month + 1).start_time, _test_end(config)) - pd.Timedelta(seconds=1)
+            room = (limit - own[0].normalize() - clock.max()) / (len(part) - 1)
             # ... in whole minutes, never faster than one event a minute.
             spacing = max(min(gap, room).floor("min"), pd.Timedelta(minutes=1))
             # Integer nanoseconds throughout: a float detour through seconds would smear the clock times.
-            moved = (
-                times[0].normalize().value + np.arange(len(rows), dtype=np.int64) * spacing.value
-                + (times - times.normalize()).asi8
-            )
-            moved = np.maximum.accumulate(moved)  # monotone even in a step shorter than a day
-            frame.loc[frame.index[rows], "timestamp"] = pd.to_datetime(moved)
-            entry.update(
-                span_hours_before=float((times[-1] - times[0]) / pd.Timedelta(hours=1)),
-                span_hours_after=float((moved[-1] - moved[0]) / 3.6e12),
-                spacing_hours=float(spacing / pd.Timedelta(hours=1)),
-            )
+            placed = own[0].normalize().value + np.arange(len(part), dtype=np.int64) * spacing.value + clock.asi8
+            placed = np.minimum(np.maximum.accumulate(placed), limit.value)  # monotone, and never past the month
+            moved[part] = placed
+            spacings[str(month)] = float(spacing / pd.Timedelta(hours=1))
+        if not (
+            (pd.DatetimeIndex(moved).to_period("M") == months).all()
+            and (moved >= pd.Timestamp(config["split"]["test"][0]).value).all()
+            and (moved < _test_end(config).value).all()
+        ):
+            raise AssertionError("slow evasion moved a keyed event out of its month or of the test period")
+        frame.loc[frame.index[rows], "timestamp"] = pd.to_datetime(moved)
+        entry.update(
+            span_hours_before=float((times[-1] - times[0]) / pd.Timedelta(hours=1)),
+            span_hours_after=float((moved[-1] - moved[0]) / 3.6e12),
+            spacing_hours=max(spacings.values()) if spacings else 0.0,
+            spacing_hours_by_month=spacings,
+        )
         record["insiders"][user] = entry
     return record
 
@@ -159,7 +185,9 @@ def evade_cover(frame: pd.DataFrame, config: dict[str, Any], *, cover: int = 20,
     """Insert `cover` benign events of the same account around every keyed test event; returns the extended frame.
 
     The cover rows are copies of the account's own benign test-period events, placed on a symmetric
-    grid of ±`minutes` around the keyed event (`cover // 2` before it, the rest after).
+    grid of ±`minutes` around the keyed event (`cover // 2` before it, the rest after). They never
+    leave the keyed event's month or the test period: a cover row carries the LDAP attributes of
+    the month it was copied from, so it must not be placed in another one (nor in validation).
     """
     if cover <= 0 or minutes <= 0:
         raise ValueError("cover and minutes must be positive")
@@ -171,6 +199,8 @@ def evade_cover(frame: pd.DataFrame, config: dict[str, Any], *, cover: int = 20,
     offsets = pd.to_timedelta(
         np.r_[np.arange(-cover // 2, 0), np.arange(1, cover - cover // 2 + 1)] * spacing, unit="m"
     )
+    test_start = pd.Timestamp(config["split"]["test"][0])
+    test_end = _test_end(config) - pd.Timedelta(seconds=1)
     rng = np.random.RandomState(seed)
     extra: list[pd.DataFrame] = []
     for row in np.flatnonzero(keyed):
@@ -178,7 +208,10 @@ def evade_cover(frame: pd.DataFrame, config: dict[str, Any], *, cover: int = 20,
         if not len(own):
             continue
         block = frame.iloc[own[rng.randint(0, len(own), size=len(offsets))]].copy()
-        block["timestamp"] = ts.iloc[row] + offsets
+        month = ts.iloc[row].to_period("M")
+        placed = (ts.iloc[row] + offsets).asi8
+        bounds = (max(month.start_time, test_start).value, min(month.end_time, test_end).value)
+        block["timestamp"] = pd.to_datetime(np.minimum(np.maximum(placed, bounds[0]), bounds[1]), unit="ns")
         block["event_id"] = [f"eg6-cover-{int(row)}-{i}" for i in range(len(offsets))]
         if "event_seq" in block:
             block["event_seq"] = -1

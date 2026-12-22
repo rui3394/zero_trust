@@ -109,8 +109,9 @@ training:
   purge_train_malicious: false
 
 evaluation:
-  # Set false (or pass --skip-ablation-b) for faster local iteration (< 8 min).
-  run_ablation_b: true
+  # Skipped on protocol B (0 answer-keyed events in the train period, so the purge refit is a
+  # no-op); --skip-ablation-b on the command line is the same switch.
+  run_ablation_b: false
 
 policy:
   # SA-ZT consequence guard (asset-name agnostic): a read-only access on the subject's own

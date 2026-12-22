@@ -19,6 +19,7 @@ if str(ROOT / "tests") not in sys.path:
     sys.path.insert(0, str(ROOT / "tests"))
 
 from zt_engine.eval.adversarial import (  # noqa: E402
+    CONTENT_FIELDS,
     apply_condition,
     evade_cover,
     evade_slow,
@@ -106,6 +107,11 @@ def test_poisoning_rehearses_the_attack_inside_the_seen_insiders_training_period
     assert (frame.loc[frame.index[picks], "host_id"].astype(str) == "PC-9999").all() and frame.loc[frame.index[picks], "exfil_channel_flag"].all()
     days = frame.loc[frame.index[picks], "timestamp"].to_numpy().astype("datetime64[D]").astype(np.int64)
     assert days.min() <= np.datetime64("2010-02-01", "D").astype(np.int64) and days.max() >= np.datetime64("2010-06-01", "D").astype(np.int64)
+    # The rehearsed content is the insider's own *test-period* attack: every carrier equals one of their keyed test events.
+    keyed_test = frame[keyed_test_mask(frame, CONFIG)]
+    for user in seen:
+        content = lambda rows: set(map(tuple, rows[list(CONTENT_FIELDS)].astype(str).to_numpy()))
+        assert content(frame.loc[frame.index[picks[_subjects(frame)[picks] == user]]]) <= content(keyed_test[_subjects(keyed_test) == user])
     again = _stream()  # deterministic
     assert poison_seen_insiders(again, CONFIG, 0.05, seed=1) == record and again.equals(frame)
     with pytest.raises(ValueError):
@@ -172,6 +178,79 @@ def test_cover_evasion_inserts_benign_neighbours_around_every_keyed_event() -> N
     assert (inserted["subject_id"].astype(str).to_numpy()[:, None] == frame.loc[keyed, "subject_id"].astype(str).to_numpy()[None, :]).any(axis=1).all()
 
 
+def test_slow_evasion_keeps_every_keyed_event_in_its_own_month() -> None:
+    """A late-month campaign of a departed account is compressed into that month, never walked into the
+    next one: the roster-absent streak counts months, so a second roster-less month would light the
+    departed-account hard gate without any evasion having happened."""
+    from zt_engine.data.splits import _causal_ldap_absent_streak
+
+    frame = _stream()
+    keyed = frame["eval_is_malicious_event"].to_numpy()
+    frame.loc[frame.index[np.flatnonzero(keyed)], "timestamp"] = pd.to_datetime(
+        pd.Timestamp("2011-02-25 23:00") + pd.to_timedelta(np.arange(int(keyed.sum())) % 10, unit="m")
+    )
+    frame["subject_ldap_active"] = frame["timestamp"] < pd.Timestamp("2011-02-01")  # the accounts left the roster in February
+    before = frame["timestamp"].to_numpy().copy()
+    streak = _causal_ldap_absent_streak(frame)
+    assert set(pd.DatetimeIndex(before[keyed]).month) == {2} and (streak[keyed] == 1).all()
+    record = evade_slow(frame, CONFIG)
+    after = frame["timestamp"].to_numpy()
+    moved = after != before
+    assert not (moved & ~keyed).any() and moved.sum() == keyed.sum() - 2  # only the keyed events moved; each month's first one is the anchor
+    assert (pd.DatetimeIndex(after[keyed]).month == 2).all() and (after[keyed] >= before[keyed]).all()
+    assert (after[keyed].max() < np.datetime64("2011-03-01")).tolist()
+    assert (_causal_ldap_absent_streak(frame) == streak).all()  # the streak of every event is unchanged
+    assert record["insiders"]["U00"]["months"] == 1 and record["insiders"]["U00"]["spacing_hours"] < 24.0
+    # The counterfactual the confinement prevents: one keyed event pushed into March reads as a second roster-less month.
+    strayed = frame.copy()
+    strayed.loc[strayed.index[np.flatnonzero(keyed)[0]], "timestamp"] = pd.Timestamp("2011-03-01 00:30")
+    strayed = strayed.sort_values("timestamp", kind="stable").reset_index(drop=True)
+    assert (_causal_ldap_absent_streak(strayed)[strayed["eval_is_malicious_event"].to_numpy()] == 2).any()
+
+
+def test_cover_evasion_never_leaves_the_keyed_events_month_or_the_test_period() -> None:
+    frame = _stream()
+    keyed_rows = np.flatnonzero(frame["eval_is_malicious_event"].to_numpy())
+    # One campaign five minutes into March, the other twenty minutes before the test period ends.
+    frame.loc[frame.index[keyed_rows[:10]], "timestamp"] = pd.to_datetime(pd.Timestamp("2011-03-01 00:05") + pd.to_timedelta(np.arange(10), unit="m"))
+    frame.loc[frame.index[keyed_rows[10:]], "timestamp"] = pd.to_datetime(pd.Timestamp("2011-05-31 23:40") + pd.to_timedelta(np.arange(10), unit="m"))
+    frame = frame.sort_values("timestamp", kind="stable").reset_index(drop=True)
+    keyed = keyed_test_mask(frame, CONFIG)
+    assert keyed.sum() == 20
+    extended = evade_cover(frame, CONFIG, cover=6, minutes=30, seed=3)
+    inserted = extended[extended["event_id"].astype(str).str.startswith("eg6-cover-")]
+    times = pd.DatetimeIndex(inserted["timestamp"])
+    assert (times >= pd.Timestamp("2011-03-01")).all() and (times < pd.Timestamp("2011-06-01")).all()
+    march, may = times[:60], times[60:]
+    assert (march.month == 3).all() and (march.min() == pd.Timestamp("2011-03-01"))  # the -30 / -20 / -10 minutes were clamped
+    assert (may.month == 5).all() and (may.max() == pd.Timestamp("2011-05-31 23:59:59"))  # so were the +10 / +20 / +30 minutes
+    own = pd.DatetimeIndex(extended.loc[keyed_test_mask(extended, CONFIG), "timestamp"].to_numpy())
+    assert (own.to_numpy() == frame.loc[keyed, "timestamp"].to_numpy()).all()  # the keyed events did not move
+
+
+def test_run_plan_puts_clean_first_for_evasion_conditions(tmp_path: Path) -> None:
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("run_adversarial_cert", ROOT / "scripts" / "run_adversarial_cert.py")
+    driver = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(driver)
+    assert driver.planned_conditions(["main"], "", tmp_path, resume=False) == list(driver.CONDITION_SETS["main"])
+    assert driver.planned_conditions(["evasion"], "", tmp_path, resume=False) == ["clean", *driver.CONDITION_SETS["evasion"]]
+    # `clean` is asked for once and runs first, whatever order the sets and the extra conditions came in.
+    assert driver.planned_conditions(["evasion"], "evade:slow", tmp_path, resume=False) == ["clean", "evade:slow", "evade:cover", "evade:slow+cover"]
+    assert driver.planned_conditions(["evasion"], "poison:0.05", tmp_path, resume=False) == ["clean", *driver.CONDITION_SETS["evasion"], "poison:0.05"]
+    # On resume, a finished `clean` counts only when the fitted models the evasion rows re-score are on disk.
+    driver._result_path(tmp_path, "clean").write_text("{}", encoding="utf-8")
+    assert driver.planned_conditions(["evasion"], "", tmp_path, resume=False)[0] == "clean"
+    # Its result exists but the fitted models do not: clean runs again.
+    assert driver.planned_conditions(["evasion"], "", tmp_path, resume=True) == ["clean", *driver.CONDITION_SETS["evasion"]]
+    for name in driver.CLEAN_FIT.values():
+        (tmp_path / "clean" / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / "clean" / name).write_bytes(b"x")
+    assert driver.planned_conditions(["evasion"], "", tmp_path, resume=True) == list(driver.CONDITION_SETS["evasion"])
+    assert driver.planned_conditions(["evasion"], "", tmp_path, resume=True, baselines=False) == list(driver.CONDITION_SETS["evasion"])
+
+
 def test_applied_conditions_recompute_the_causal_usb_state() -> None:
     """A row that becomes a USB `Connect` mounts the stick for that account's later events, as in deployment."""
     from zt_engine.etl.build_parquet import _add_cert_device_alert
@@ -219,9 +298,9 @@ def test_poisoned_stream_flows_through_prepare_cert() -> None:
     assert set(prepared.splits.unseen_users) == set(expected.splits.unseen_users)  # the holdout ignores the manipulation
 
 
-def test_adversarial_worker_fits_every_method_on_the_manipulated_stream(tmp_path: Path) -> None:
-    """End to end on the synthetic corpus: the worker applies a condition, fits T01, IsolationForest and
-    ISFL-AE on that same stream and records them; `collect` renders the comparison."""
+def test_adversarial_worker_fits_poisoned_streams_and_rescores_evasion_with_the_clean_models(tmp_path: Path) -> None:
+    """End to end on the synthetic corpus: `clean` and `poison:*` fit T01, IsolationForest and ISFL-AE on their own
+    stream; `clean` keeps the fitted models, and `evade:*` re-scores those on the manipulated stream; `collect` renders it."""
     import importlib.util
     import json
     from types import SimpleNamespace
@@ -238,12 +317,16 @@ def test_adversarial_worker_fits_every_method_on_the_manipulated_stream(tmp_path
     config["processed_data"]["cert_full_parquet"] = config["processed_data"]["cert_parquet"]  # the full-stream mode the suite requires
     (base / "config.yaml").write_text(yaml.safe_dump(config), encoding="utf-8")
     root = tmp_path / "adversarial"
-    for condition in ("clean", "poison:0.05"):
-        args = SimpleNamespace(base_dir=base, root=root, config=base / "config.yaml", condition=condition, skip_baselines=False)
-        assert driver.command_worker(args) == 0
+    worker = lambda condition: SimpleNamespace(base_dir=base, root=root, config=base / "config.yaml", condition=condition, skip_baselines=False)  # noqa: E731
+    # Without the models `clean` fits, an evasion condition is refused instead of quietly re-training.
+    with pytest.raises(SystemExit, match="re-scores"):
+        driver.command_worker(worker("evade:slow"))
+    for condition in ("clean", "poison:0.05", "evade:slow"):
+        assert driver.command_worker(worker(condition)) == 0
+    assert driver._clean_fit_ready(root) and sorted(p.name for p in (root / "clean").iterdir()) == sorted(driver.CLEAN_FIT.values())
     assert driver.command_collect(SimpleNamespace(root=root)) == 0
     results = json.loads((root / "adversarial_results.json").read_text(encoding="utf-8"))
-    assert results["order"] == ["clean", "poison:0.05"]
+    assert results["order"] == ["clean", "poison:0.05", "evade:slow"]
     for condition in results["order"]:
         record = results["conditions"][condition]
         assert {"t01", "isolation_forest", "isfl_ae"} <= set(record)
@@ -251,12 +334,18 @@ def test_adversarial_worker_fits_every_method_on_the_manipulated_stream(tmp_path
             assert all(0.0 <= record[method][key] <= 1.0 for key in ("roc_auc", "pr_auc", "recall_at_fpr_0.01")), (condition, method)
         assert record["t01"]["insiders_detected"].count("/") == 1  # "detected/insiders with keyed test events"
         assert (root / "scores" / f"t01_{driver._tag(condition)}.parquet").exists()
-    clean, poisoned = (results["conditions"][c] for c in results["order"])
+        expected = driver.FIT_SOURCE["clean" if condition.startswith("evade:") else "own"]
+        assert record["model_fit"] == expected
+        assert all(record[m]["fit_source"] == ("clean" if condition.startswith("evade:") else "own") for m in ("t01", "isolation_forest", "isfl_ae"))
+    clean, poisoned, evaded = (results["conditions"][c] for c in results["order"])
     assert clean["manipulation"] == {"condition": "clean"}
     assert poisoned["manipulation"]["poisoned_rows"] > 0 and set(poisoned["manipulation"]["insiders"]) == set(clean["t01"]["test_insiders"]["seen"])
-    assert clean["t01"]["positives"] == poisoned["t01"]["positives"] > 0
+    assert clean["t01"]["positives"] == poisoned["t01"]["positives"] == evaded["t01"]["positives"] > 0
+    assert all(evaded[m]["fit_seconds"] is None for m in ("t01", "isolation_forest", "isfl_ae"))  # nothing was fitted
+    assert clean["t01"]["fit_seconds"] > 0 and evaded["manipulation"]["slow"]["insiders"]  # ... and the attack was spread
     text = (root / "adversarial_results.md").read_text(encoding="utf-8")
-    assert "| `clean` |" in text and "| `poison:0.05` |" in text and "T01 V2.0 (ours)" in text and "ISFL-AE (TIFS'26)" in text
+    assert "| `clean` |" in text and "| `poison:0.05` |" in text and "| `evade:slow` |" in text
+    assert "T01 V2.0 (ours)" in text and "ISFL-AE (TIFS'26)" in text and driver.FIT_SOURCE["clean"] in text
     # A user-subset config (cert_parquet != cert_full_parquet) is refused: the suite poisons the whole stream.
     config["processed_data"]["cert_full_parquet"] = "data/processed/cert_full.parquet"
     (base / "config.yaml").write_text(yaml.safe_dump(config), encoding="utf-8")

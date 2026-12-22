@@ -6,11 +6,13 @@
 
 Each seed gets `<root>/seed<N>/config.yaml` (the base config with only `project.seed`,
 `outputs.dir` and `outputs.checkpoints_dir` changed) and runs in a fresh process, so the memory of
-the previous seed is returned to the OS. A seed whose `mvp_metrics.json` already exists is skipped
-(resume); `--reuse <seed>=<sealed output dir>` records a sealed run for that seed instead of running
-it again. `collect` writes the mean +/- sample std of every headline metric and records, per seed,
-which insiders fell into the cold-start holdout: with four observable insiders (r6.2) that is
-sampling variance and must not be read as model variance.
+the previous seed is returned to the OS. A seed whose `mvp_metrics.json` already exists is not run
+again (resume); `--reuse <seed>=<sealed output dir>` records a sealed run for that seed instead of
+running it again. With `--baselines` the paired baselines (IsolationForest, ISFL-AE, ...) are run on
+each seed's own holdout - also on resume, whenever the seed has no `baseline_comparison.json` yet.
+`collect` writes the mean +/- sample std of every headline metric for T01 and for each paired
+baseline, and records, per seed, which insiders fell into the cold-start holdout: with four
+observable insiders (r6.2) that is sampling variance and must not be read as model variance.
 """
 
 from __future__ import annotations
@@ -29,12 +31,16 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 
+# The six pre-registered primary metrics first (review ruling 2), the secondary ones after them.
 HEADLINE: tuple[tuple[str, tuple[Any, ...]], ...] = (
-    ("roc_auc", ("test", "malicious_event", "roc_auc")),
     ("pr_auc", ("test", "malicious_event", "pr_auc")),
     ("recall_at_fpr_0.001", ("test", "malicious_event", "recall_at_fpr_0.001")),
-    ("recall_at_fpr_0.005", ("test", "malicious_event", "recall_at_fpr_0.005")),
     ("recall_at_fpr_0.01", ("test", "malicious_event", "recall_at_fpr_0.01")),
+    ("unseen_benign_block_rate", ("test_unseen_users_cold_start", "benign_block_rate")),
+    ("itadmin_cross_host_logon_fb", ("test_false_block_rates", "benign_itadmin_cross_host_logon", "false_block_rate")),
+    ("btce_pre_exfil_rate", ("pre_exfiltration_lead_time", "overall", "pre_exfil_rate")),
+    ("roc_auc", ("test", "malicious_event", "roc_auc")),
+    ("recall_at_fpr_0.005", ("test", "malicious_event", "recall_at_fpr_0.005")),
     ("recall_at_fpr_0.05", ("test", "malicious_event", "recall_at_fpr_0.05")),
     ("operating_point_recall", ("test", "malicious_event", "blocked_at_operating_point", "recall")),
     ("operating_point_fpr", ("test", "malicious_event", "blocked_at_operating_point", "fpr")),
@@ -43,12 +49,10 @@ HEADLINE: tuple[tuple[str, tuple[Any, ...]], ...] = (
     ("seen_recall_at_fpr_0.01", ("test_seen_users", "malicious_event", "recall_at_fpr_0.01")),
     ("unseen_roc_auc", ("test_unseen_users_cold_start", "malicious_event", "roc_auc")),
     ("unseen_recall_at_fpr_0.01", ("test_unseen_users_cold_start", "malicious_event", "recall_at_fpr_0.01")),
-    ("unseen_benign_block_rate", ("test_unseen_users_cold_start", "benign_block_rate")),
-    ("itadmin_cross_host_logon_fb", ("test_false_block_rates", "benign_itadmin_cross_host_logon", "false_block_rate")),
     ("employee_decoy_fb", ("test_false_block_rates", "benign_employee_decoy_file_hit", "false_block_rate")),
-    ("btce_pre_exfil_rate", ("pre_exfiltration_lead_time", "overall", "pre_exfil_rate")),
     ("btce_median_lead_hours", ("pre_exfiltration_lead_time", "overall", "median_lead_time_before_end_hours")),
 )
+PRIMARY = HEADLINE[:6]
 SHARES = frozenset({  # reported in percent
     "recall_at_fpr_0.001", "recall_at_fpr_0.005", "recall_at_fpr_0.01", "recall_at_fpr_0.05", "operating_point_recall",
     "operating_point_fpr", "seen_recall_at_fpr_0.01", "unseen_recall_at_fpr_0.01", "unseen_benign_block_rate",
@@ -132,48 +136,61 @@ def _stream(command: list[str], log_path: Path) -> int:
         return process.wait()
 
 
+def _run_baselines(seed_dir: Path, config_path: Path, base_dir: Path, baselines: list[str]) -> bool:
+    """The paired baselines of one seed (its own holdout), resuming whatever is already complete."""
+    command = [
+        sys.executable, "-u", str(ROOT / "scripts" / "run_baselines_cert.py"),
+        "--config", str(config_path), "--base-dir", str(base_dir), "--resume", "--baselines", *baselines,
+    ]
+    ok = _stream(command, seed_dir / "baselines.log") == 0 and (seed_dir / "baseline_comparison.json").exists()
+    if not ok:
+        print(f"[seeds] {seed_dir.name}: baselines FAILED (re-run the same command to retry)", flush=True)
+    return ok
+
+
 def command_run(args: argparse.Namespace) -> int:
     _, root, base_dir = _resolve(args)
     reuse = _parse_reuse(args.reuse)
+    wanted = [part.strip() for part in args.baselines.split(",") if part.strip()]
     failed: list[int] = []
     for seed in _seeds(args.seeds):
         seed_dir = _seed_dir(root, seed)
+        config_path = seed_dir / "config.yaml"
         if seed in reuse:
             if not (reuse[seed] / "mvp_metrics.json").exists():
                 raise SystemExit(f"--reuse {seed}: {reuse[seed] / 'mvp_metrics.json'} does not exist")
             seed_dir.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(reuse[seed] / "mvp_metrics.json", seed_dir / "mvp_metrics.json")
-            for scores in sorted(reuse[seed].glob("test_scores_*.parquet")):  # the significance tables need them
-                shutil.copy2(scores, seed_dir / scores.name)
+            # The run comes with everything the tables need: its metrics, its per-event scores and, when it
+            # has them, its paired baselines.
+            brought = ["mvp_metrics.json", "baseline_comparison.json", *(path.name for path in sorted(reuse[seed].glob("test_scores_*.parquet")))]
+            for name in dict.fromkeys(brought):
+                if (reuse[seed] / name).exists():
+                    shutil.copy2(reuse[seed] / name, seed_dir / name)
             (seed_dir / "REUSED_FROM.txt").write_text(f"{reuse[seed]}\n", encoding="utf-8")
             print(f"[seeds] seed {seed}: recorded the run {reuse[seed]} (not re-run)", flush=True)
-            continue
-        if (seed_dir / "mvp_metrics.json").exists():
-            print(f"[seeds] seed {seed}: already complete ({seed_dir / 'mvp_metrics.json'}), skipping", flush=True)
-            continue
-        config_path = seed_dir / "config.yaml"
-        if not config_path.exists():
-            raise SystemExit(f"{config_path} is missing: run `plan` first")
-        command = [
-            sys.executable, "-u", str(ROOT / "scripts" / "train_and_eval_mvp.py"),
-            "--config", str(config_path), "--base-dir", str(base_dir),
-        ]
-        if args.skip_ablation_b:
-            command.append("--skip-ablation-b")
-        if _stream(command, seed_dir / "run.log") or not (seed_dir / "mvp_metrics.json").exists():
-            failed.append(seed)
-            print(f"[seeds] seed {seed} FAILED", flush=True)
-            continue
-        print(f"[seeds] seed {seed} done", flush=True)
-        if args.baselines:  # the same seed's holdout, so the baselines are paired with this run
+        elif (seed_dir / "mvp_metrics.json").exists():
+            print(f"[seeds] seed {seed}: run already complete ({seed_dir / 'mvp_metrics.json'}), skipping", flush=True)
+        else:
+            if not config_path.exists():
+                raise SystemExit(f"{config_path} is missing: run `plan` first")
             command = [
-                sys.executable, "-u", str(ROOT / "scripts" / "run_baselines_cert.py"),
-                "--config", str(config_path), "--base-dir", str(base_dir), "--resume",
-                "--baselines", *(part.strip() for part in args.baselines.split(",") if part.strip()),
+                sys.executable, "-u", str(ROOT / "scripts" / "train_and_eval_mvp.py"),
+                "--config", str(config_path), "--base-dir", str(base_dir),
             ]
-            if _stream(command, seed_dir / "baselines.log"):
+            if args.skip_ablation_b:
+                command.append("--skip-ablation-b")
+            if _stream(command, seed_dir / "run.log") or not (seed_dir / "mvp_metrics.json").exists():
                 failed.append(seed)
-                print(f"[seeds] seed {seed}: baselines FAILED (re-run the same command to retry)", flush=True)
+                print(f"[seeds] seed {seed} FAILED", flush=True)
+                continue
+            print(f"[seeds] seed {seed} done", flush=True)
+        # The same seed's holdout, so the baselines are paired with this run. A run that is complete
+        # without them (an interrupted earlier resume, a reused sealed run) gets them now.
+        if wanted and not (seed_dir / "baseline_comparison.json").exists():
+            if not config_path.exists():
+                raise SystemExit(f"{config_path} is missing: run `plan` first")
+            if not _run_baselines(seed_dir, config_path, base_dir, wanted):
+                failed.append(seed)
     if failed:
         print(f"[seeds] failed seeds: {failed} (re-run the same command to retry only these)", flush=True)
         return 1
@@ -210,6 +227,8 @@ def command_collect(args: argparse.Namespace) -> int:
             reused_from=(seed_dir / "REUSED_FROM.txt").read_text(encoding="utf-8").strip() if (seed_dir / "REUSED_FROM.txt").exists() else None,
         )
         rows[int(seed_dir.name.removeprefix("seed"))] = row
+        # The seed's paired baselines (same holdout, same seeds): the same metrics, read from `baseline_comparison.json`.
+        row["baselines"], row["baseline_scenarios"] = _baseline_rows(seed_dir)
     if not rows:
         raise SystemExit(f"no completed seed under {args.root}")
     seeds = sorted(rows)
@@ -217,6 +236,8 @@ def command_collect(args: argparse.Namespace) -> int:
     summary = {name: {str(seed): rows[seed][name] for seed in seeds} for name in numeric}
     table: list[str] = [
         f"# Seed statistics ({args.root.name}, seeds {', '.join(map(str, seeds))}; mean +/- sample std over seeds)",
+        "",
+        "The six pre-registered primary metrics come first, the secondary ones after them.",
         "",
         "| Metric | " + " | ".join(f"seed {seed}" for seed in seeds) + " | mean +/- std |",
         "| --- | " + " | ".join("---" for _ in seeds) + " | --- |",
@@ -242,16 +263,78 @@ def command_collect(args: argparse.Namespace) -> int:
     reused = {seed: rows[seed]["reused_from"] for seed in seeds if rows[seed].get("reused_from")}
     if reused:
         table += ["", "Reused sealed runs (not re-run): " + ", ".join(f"seed {seed} <- {path}" for seed, path in reused.items()) + "."]
-    (args.root / "seed_statistics.json").write_text(
+    paired = _paired_rows(rows, seeds)
+    if paired["baselines"]:
+        have = {name: [seed for seed in seeds if name in rows[seed]["baselines"]] for name in paired["baselines"]}
+        table += [
+            "", "## Paired baselines (re-run on each seed's own holdout; mean +/- sample std over the seeds that have them)", "",
+            "| Baseline | Metric | " + " | ".join(f"seed {seed}" for seed in seeds) + " | mean +/- std |",
+            "| --- | --- | " + " | ".join("---" for _ in seeds) + " | --- |",
+        ]
+        for name in paired["baselines"]:
+            for metric in numeric:
+                values = [rows[seed]["baselines"].get(name, {}).get(metric) for seed in seeds]
+                table.append(f"| {name} | {metric} | " + " | ".join(cell(metric, v) for v in values) + f" | {_fmt(metric, values)} |")
+        table += ["", "| Baseline | Scenario | " + " | ".join(f"seed {seed}" for seed in seeds) + " | mean +/- std |",
+                  "| --- | --- | " + " | ".join("---" for _ in seeds) + " | --- |"]
+        for name in paired["baselines"]:
+            for scenario in paired["scenarios"]:
+                values = [rows[seed]["baseline_scenarios"].get(name, {}).get(scenario) for seed in seeds]
+                table.append(f"| {name} | {scenario} | " + " | ".join(cell("operating_point_recall", v) for v in values) + f" | {_fmt('operating_point_recall', values)} |")
+        table += ["", "Baselines present: " + "; ".join(f"{name} on seeds {seeds_of}" for name, seeds_of in have.items()) + "."]
+    (root / "seed_statistics.json").write_text(
         json.dumps({"seeds": seeds, "per_seed": {str(k): v for k, v in rows.items()}, "summary": summary,
-                    "mean_std": {name: _fmt(name, [rows[seed][name] for seed in seeds]) for name in numeric}},
+                    "mean_std": {name: _fmt(name, [rows[seed][name] for seed in seeds]) for name in numeric},
+                    "paired_baselines": paired["summary"], "paired_baseline_scenarios": paired["scenario_summary"]},
                    ensure_ascii=False, indent=2, default=str),
         encoding="utf-8",
     )
     text = "\n".join(table) + "\n"
-    (args.root / "seed_statistics.md").write_text(text, encoding="utf-8")
+    (root / "seed_statistics.md").write_text(text, encoding="utf-8")
     print(text)
     return 0
+
+
+def _baseline_rows(seed_dir: Path) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+    """`({baseline: {metric: value}}, {baseline: {scenario: event_recall}})` of one seed's paired baselines."""
+    path = seed_dir / "baseline_comparison.json"
+    if not path.exists():
+        return {}, {}
+    if str(ROOT / "src") not in sys.path:
+        sys.path.insert(0, str(ROOT / "src"))
+    from zt_engine.eval.baselines import ALL_BASELINES  # noqa: E402  (the file also carries T01's own rows for its table)
+
+    # Only the external baselines: `t01_full` / `m3_causal_clean` are T01 itself and belong to the table above.
+    baselines = {name: entry for name, entry in json.loads(path.read_text(encoding="utf-8")).get("baselines", {}).items() if name in ALL_BASELINES}
+    # T01 nests its test slice one level deeper (`test.malicious_event.roc_auc`) than a baseline entry does.
+    metrics = {name: (where[:1] + where[2:] if where[1] == "malicious_event" else where) for name, where in HEADLINE}
+    return (
+        {name: {metric: _get(entry, where) for metric, where in metrics.items()} for name, entry in baselines.items()},
+        {name: {key: (value or {}).get("event_recall") for key, value in (entry.get("per_scenario") or {}).items()} for name, entry in baselines.items()},
+    )
+
+
+def _paired_rows(rows: dict[int, dict[str, Any]], seeds: list[int]) -> dict[str, Any]:
+    """Mean +/- std over seeds of every paired baseline, next to the same statistics of T01."""
+    names = sorted({name for seed in seeds for name in rows[seed]["baselines"]})
+    scenarios = sorted({key for seed in seeds for name in rows[seed]["baseline_scenarios"] for key in rows[seed]["baseline_scenarios"][name]})
+    summary = {
+        name: {
+            metric: {"per_seed": {str(seed): rows[seed]["baselines"].get(name, {}).get(metric) for seed in seeds},
+                     "mean_std": _fmt(metric, [rows[seed]["baselines"].get(name, {}).get(metric) for seed in seeds])}
+            for metric, _ in HEADLINE
+        }
+        for name in names
+    }
+    scenario_summary = {
+        name: {
+            key: {"per_seed": {str(seed): rows[seed]["baseline_scenarios"].get(name, {}).get(key) for seed in seeds},
+                  "mean_std": _fmt("operating_point_recall", [rows[seed]["baseline_scenarios"].get(name, {}).get(key) for seed in seeds])}
+            for key in scenarios
+        }
+        for name in names
+    }
+    return {"baselines": names, "scenarios": scenarios, "summary": summary, "scenario_summary": scenario_summary}
 
 
 def parse_args() -> argparse.Namespace:

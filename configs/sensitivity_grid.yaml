@@ -17,4 +17,7 @@ fit_time:
   models.m3_behavior.bayesian_shrinkage.kappa: [50, 1000]   # pseudo-count of the role reference against the user's own (default 250)
   models.m5_context.tail_start: [1.5, 2.5]                  # -log10(role quantile) where the M5 tail begins (default 2.0)
   models.m5_context.tail_slope: [0.2, 0.8]                  # steepness of the M5 tail (default 0.4)
-  models.m6_joint.n_raw_trees: [48, 192]                    # axis-aligned trees of the joint forest (default 96)
+  # The joint forest always has `n_raw_trees + n_proj_groups * trees_per_proj` = n_raw_trees + 32 trees per
+  # bucket; with `use_random_proj: false` all of them are axis-aligned, so these points are forests of
+  # 80 / 224 trees around the default 128 (the default run, 96 + 32, is the reference row).
+  models.m6_joint.n_raw_trees: [48, 192]

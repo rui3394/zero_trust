@@ -39,22 +39,20 @@ for folder in ("src", "scripts"):
     if str(ROOT / folder) not in sys.path:
         sys.path.insert(0, str(ROOT / folder))
 
-from run_seeds_cert import SHARES, _get  # noqa: E402  (the headline metrics have one definition)
+from run_seeds_cert import PRIMARY, SHARES, _get  # noqa: E402  (the headline metrics have one definition)
 from zt_engine.pipeline import is_evaluation_time  # noqa: E402
 
 DEFAULT_GRID = ROOT / "configs" / "sensitivity_grid.yaml"
 CLASSES = ("eval_time", "fit_time")
+ALIASES = {"eval": "eval_time", "fit": "fit_time"}  # what `--only` also takes, as the usage line spells it
 POINT_FILE = "sensitivity_point.json"
+# The six pre-registered primary metrics first (review ruling 2, one definition shared with the seed statistics),
+# the secondary ones after them.
 TABLE: tuple[tuple[str, tuple[Any, ...]], ...] = (
+    *PRIMARY,
     ("roc_auc", ("test", "malicious_event", "roc_auc")),
-    ("pr_auc", ("test", "malicious_event", "pr_auc")),
-    ("recall_at_fpr_0.001", ("test", "malicious_event", "recall_at_fpr_0.001")),
-    ("recall_at_fpr_0.01", ("test", "malicious_event", "recall_at_fpr_0.01")),
     ("operating_point_recall", ("test", "malicious_event", "blocked_at_operating_point", "recall")),
     ("operating_point_fpr", ("test", "malicious_event", "blocked_at_operating_point", "fpr")),
-    ("unseen_benign_block_rate", ("test_unseen_users_cold_start", "benign_block_rate")),
-    ("itadmin_cross_host_logon_fb", ("test_false_block_rates", "benign_itadmin_cross_host_logon", "false_block_rate")),
-    ("btce_pre_exfil_rate", ("pre_exfiltration_lead_time", "overall", "pre_exfil_rate")),
 )
 PERCENT = frozenset(SHARES)  # metrics that are shares, reported in percent
 LABELS = {
@@ -386,7 +384,7 @@ def command_collect(args: argparse.Namespace) -> int:
     lines = [
         f"# Hyper-parameter sensitivity ({root.name}; one factor at a time, the base run is the reference row)",
         "",
-        f"Reference run, every knob at its default: `{reference_name}`",
+        f"Reference run, every knob at its default: `{reference_name}`. The six pre-registered primary metrics come first.",
         "",
     ]
     for knob, block in rows.items():
@@ -431,7 +429,7 @@ def parse_args() -> argparse.Namespace:
     run = commands.add_parser("run", help="Run the pending points; finished ones are skipped.")
     run.add_argument("--root", type=Path, required=True)
     run.add_argument("--base-dir", type=Path, default=ROOT, help="Project root the config paths resolve against.")
-    run.add_argument("--only", choices=CLASSES, help="Run one class of points only.")
+    run.add_argument("--only", choices=CLASSES + tuple(ALIASES), help="Run one class of points only (eval_time | fit_time; eval | fit for short).")
     run.add_argument("--skip-ablation-b", action="store_true", help="Pass --skip-ablation-b to every fit-time point.")
     run.add_argument("--checkpoint", type=Path, help="Overrides the plan's checkpoint for the evaluation-time points.")
     collect = commands.add_parser("collect", help="Aggregate the finished points next to the reference run.")
@@ -441,7 +439,10 @@ def parse_args() -> argparse.Namespace:
     worker.add_argument("--plan", type=Path, required=True)
     worker.add_argument("--base-dir", type=Path, default=ROOT, help="Project root the config paths resolve against.")
     worker.add_argument("--checkpoint", type=Path, help="Overrides the plan's checkpoint.")
-    return parser.parse_args()
+    args = parser.parse_args()
+    if getattr(args, "only", None) is not None:
+        args.only = ALIASES.get(args.only, args.only)
+    return args
 
 
 def main() -> int:

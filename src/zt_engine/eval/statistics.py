@@ -167,8 +167,9 @@ def paired_user_bootstrap(
 
     Each resample draws users with replacement (their event blocks whole, repeated users repeated),
     so within-user dependence and the per-user event counts are preserved. The gap is computed on the
-    same resample for both methods (paired). `p_gap` is the two-sided sign-share of the gap, with the
-    add-one correction that keeps it away from exactly zero.
+    same resample for both methods (paired). `p_gap` is the two-sided sign share of the gap with the
+    add-one correction; a tie (gap exactly 0) counts on both sides, so a gap that is 0 in most
+    resamples is no evidence of a difference - which agrees with the percentile interval of the gap.
     """
     y = np.asarray(y_true, dtype=bool)
     names = list(scores)
@@ -198,15 +199,33 @@ def paired_user_bootstrap(
                 gap = sample - draws[reference][m]
                 finite_gap = gap[np.isfinite(gap)]
                 if len(finite_gap):
-                    below = float((finite_gap <= 0).mean())
+                    # Ties on both sides: counted on one side only, a gap that is 0 in 999 of 1,000 resamples
+                    # and negative once would read as "below zero in every resample" and get p = 0.002.
+                    at_or_below = int((finite_gap <= 0).sum())
+                    at_or_above = int((finite_gap >= 0).sum())
                     out[name][m].update(
                         {
                             "gap_ci_low": float(np.percentile(finite_gap, 2.5)),
                             "gap_ci_high": float(np.percentile(finite_gap, 97.5)),
-                            "p_gap": float(min(1.0, 2.0 * (min(below, 1.0 - below) * len(finite_gap) + 1.0) / (len(finite_gap) + 1.0))),
+                            "p_gap": float(min(1.0, 2.0 * (min(at_or_below, at_or_above) + 1.0) / (len(finite_gap) + 1.0))),
+                            "gap_ties": int((finite_gap == 0).sum()),
                         }
                     )
     return out
+
+
+def holm_bonferroni(pvalues: Mapping[str, float]) -> dict[str, float]:
+    """Holm's step-down adjusted p-values of one family of tests (valid under any dependence).
+
+    Undefined inputs stay undefined and do not count towards the size of the family.
+    """
+    finite = sorted(((key, float(p)) for key, p in pvalues.items() if p is not None and np.isfinite(p)), key=lambda item: item[1])
+    adjusted: dict[str, float] = {}
+    running = 0.0
+    for rank, (key, p) in enumerate(finite):
+        running = max(running, (len(finite) - rank) * p)
+        adjusted[key] = min(1.0, running)
+    return {key: adjusted.get(key, float("nan")) for key in pvalues}
 
 
 # --------------------------------------------------------------------------- DeLong (paired ROC curves)
@@ -263,24 +282,34 @@ def significance_report(
 ) -> dict[str, Any]:
     """Point values, user-level bootstrap CIs, paired gaps to `reference` and DeLong tests against it.
 
-    `scores` is a frame of `load_run_scores`: the key columns plus one float column per method.
+    `scores` is a frame of `load_run_scores`: the key columns plus one float column per method. The
+    resampling unit is the answer-key owner (`insider`): an event recorded under a borrowed account
+    stays in the block of the insider who borrowed it. Two Holm families: every `p_gap` of this
+    table together, and the DeLong tests (ROC AUC only) together.
     """
     y = scores["malicious"].to_numpy(dtype=bool)
-    users = scores["subject_id"].to_numpy()
+    users = scores["insider"].to_numpy()
     methods = [c for c in scores.columns if c not in KEY_COLUMNS]
     if reference not in methods:
         raise ValueError(f"reference {reference!r} is not a scored method of this frame")
     vectors = {m: scores[m].to_numpy(dtype=np.float64) for m in methods}
+    bootstrap = paired_user_bootstrap(y, users, vectors, n_resamples=n_resamples, seed=seed, metrics=metrics, reference=reference)
+    delong = {m: delong_roc_test(y, vectors[reference], vectors[m]) for m in methods if m != reference}
+    p_gap = {f"{m}|{metric}": bootstrap[m][metric]["p_gap"] for m in methods if m != reference for metric in metrics if "p_gap" in bootstrap[m][metric]}
     return {
         "events": int(len(y)),
         "positives": int(y.sum()),
         "users": int(pd.Series(users).nunique()),
-            "n_resamples": int(n_resamples),
-            "seed": int(seed),
-            "reference": reference,
+        "n_resamples": int(n_resamples),
+        "seed": int(seed),
+        "reference": reference,
         "point": {m: point_metrics(y, vectors[m], metrics) for m in methods},
-        "bootstrap": paired_user_bootstrap(y, users, vectors, n_resamples=n_resamples, seed=seed, metrics=metrics, reference=reference),
-        "delong_roc": {m: delong_roc_test(y, vectors[reference], vectors[m]) for m in methods if m != reference},
+        "bootstrap": bootstrap,
+        "delong_roc": delong,
+        "holm": {
+            "p_gap": holm_bonferroni(p_gap),  # keys "<method>|<metric>"
+            "delong": holm_bonferroni({m: test["p"] for m, test in delong.items()}),
+        },
     }
 
 
@@ -290,31 +319,47 @@ def _p_value(p: float) -> str:
     return f"{p:.3f}" if p >= 1e-3 else f"{p:.1e}"
 
 
-def render_significance_md(report: dict[str, Any], display: Mapping[str, str] | None = None) -> str:
-    """The significance report as GitHub-flavored markdown: one table per metric, one row per method."""
+def _marked(p: float, adjusted: float) -> str:
+    """`p` as text, followed by the Holm-adjusted value; a star when it stays below 5% after adjustment."""
+    if not np.isfinite(adjusted):
+        return _p_value(p)
+    return f"{_p_value(p)} / {_p_value(adjusted)}{' ★' if adjusted < 0.05 else ''}"
+
+
+def render_significance_md(
+    report: dict[str, Any], display: Mapping[str, str] | None = None, *, heading: str | None = None, level: int = 2
+) -> str:
+    """The significance report as GitHub-flavored markdown: one table per metric, one row per method.
+
+    `p_gap` and `p_DeLong` are shown as `raw / Holm-adjusted`; DeLong's test is defined for the ROC
+    curves, so its column stands in the ROC table only.
+    """
     reference = report["reference"]
     methods = list(report["point"])
     shown = {m: (display or {}).get(m, m) for m in methods}
+    hashes, sub = "#" * level, "#" * (level + 1)
     lines = [
-        f"# Significance: user-level paired bootstrap ({report['n_resamples']:,} resamples) and DeLong's test",
+        heading or f"{hashes} Significance: user-level paired bootstrap ({report['n_resamples']:,} resamples) and DeLong's test",
         "",
         f"Reference: **{shown[reference]}**. {report['events']:,} test events, {report['positives']:,} answer-keyed "
-        f"posititives, {report['users']:,} users; resampling seed {report['seed']}.",
+        f"positives, {report['users']:,} users; resampling seed {report['seed']}.",
         "",
         "CI = percentile 95% interval over user-level resamples (a user's events are drawn as one block). "
-        "Gap = method - reference on the same resample; `p_gap` = two-sided sign-share of the gap; "
-        "`p_DeLong` = two-sided DeLong test of the paired ROC curves (events as units). "
+        "Gap = method - reference on the same resample; `p_gap` = two-sided sign share of the gap, a tie counting on "
+        "both sides; `p_DeLong` = two-sided DeLong test of the paired ROC curves (events as units). Each is shown as "
+        "`raw / Holm-adjusted` over all the tests of its kind in this table (★ = still below 5% after adjustment). "
         "With very few insiders in the test period the user-level interval mostly reflects which of them a resample draws.",
         "",
     ]
     for metric in report["point"][reference]:
         share = metric.startswith("recall_at_fpr_")
         fmt = (lambda v: f"{100 * v:.2f}%") if share else (lambda v: f"{v:.4f}")
+        roc = metric == "roc_auc"
         lines += [
-            f"## {metric}" + (" (share of positives)" if share else ""),
+            f"{sub} {metric}" + (" (share of positives)" if share else ""),
             "",
-            "| Method | point | 95% CI | gap vs reference [95% CI] | p_gap | p_DeLong |",
-            "| --- | --- | --- | --- | --- | --- |",
+            "| Method | point | 95% CI | gap vs reference [95% CI] | p_gap raw / Holm |" + (" p_DeLong raw / Holm |" if roc else ""),
+            "| --- | --- | --- | --- | --- |" + (" --- |" if roc else ""),
         ]
         for m in methods:
             ci = report["bootstrap"][m][metric]
@@ -322,11 +367,11 @@ def render_significance_md(report: dict[str, Any], display: Mapping[str, str] | 
                 gap, p_gap = "reference", ""
             else:
                 span = f"{ci['gap_ci_low']:+.4f} … {ci['gap_ci_high']:+.4f}" if not share else f"{100 * ci['gap_ci_low']:+.2f} … {100 * ci['gap_ci_high']:+.2f} pp"
-                gap, p_gap = span, _p_value(ci.get("p_gap", float("nan")))
+                gap, p_gap = span, _marked(ci.get("p_gap", float("nan")), report.get("holm", {}).get("p_gap", {}).get(f"{m}|{metric}", float("nan")))
             delong = report["delong_roc"].get(m)
             lines.append(
-                f"| {shown[m]} | {fmt(report['point'][m][metric])} | {fmt(ci['ci_low'])} … {fmt(ci['ci_high'])} | {gap} | {p_gap} | "
-                f"{_p_value(delong['p']) if delong else ''} |"
+                f"| {shown[m]} | {fmt(report['point'][m][metric])} | {fmt(ci['ci_low'])} … {fmt(ci['ci_high'])} | {gap} | {p_gap} |"
+                + (f" {_marked(delong['p'], report.get('holm', {}).get('delong', {}).get(m, float('nan')))} |" if roc and delong else "")
             )
         lines.append("")
     return "\n".join(lines)
@@ -343,6 +388,6 @@ def format_mean_std(values: list[float], *, percent: bool = False, digits: int =
 
 
 __all__ = [
-    "KEY_COLUMNS", "METRICS", "delong_roc_test", "format_mean_std", "load_run_scores", "paired_user_bootstrap",
+    "KEY_COLUMNS", "METRICS", "delong_roc_test", "format_mean_std", "holm_bonferroni", "load_run_scores", "paired_user_bootstrap",
     "point_metrics", "recall_at_fpr", "render_significance_md", "significance_report", "test_score_frame", "write_test_scores",
 ]

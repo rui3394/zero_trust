@@ -6,10 +6,16 @@
 
 Every condition is one isolated worker process (so the memory of the previous one is returned to the
 OS): it loads the canonical stream, applies the manipulation *before* `prepare_cert` (host ownership,
-causal context, M3 sequences and session risk are therefore recomputed on the manipulated stream),
-fits T01 once, evaluates it, and fits IsolationForest and ISFL-AE on the same stream. Nothing is
-re-trained per insider: at a given ratio every seen test insider is poisoned in the same fit.
-Conditions already written under the root are skipped (`--resume`).
+causal context, M3 sequences and session risk are therefore recomputed on the manipulated stream)
+and evaluates T01, IsolationForest and ISFL-AE on it. Nothing is re-trained per insider: at a given
+ratio every seen test insider is poisoned in the same fit.
+
+Poisoning edits the training period, so every `poison:*` / `global:*` condition fits all three models
+on its own stream. Evasion edits the test period only: the `clean` condition (always run first) keeps
+its fitted models under `<root>/clean/`, and `evade:*` re-scores exactly those on the manipulated
+stream - M3, the forests and ISFL-AE are not re-trained, so the evasion rows differ from `clean` by the
+manipulation alone and not by training noise. Conditions already written under the root are skipped
+(`--resume`).
 """
 
 from __future__ import annotations
@@ -17,6 +23,7 @@ from __future__ import annotations
 import argparse
 import gc
 import json
+import pickle
 import subprocess
 import sys
 import time
@@ -32,6 +39,9 @@ from zt_engine.eval.adversarial import CONDITION_SETS  # noqa: E402
 HEADLINE: tuple[str, ...] = ("roc_auc", "pr_auc", "recall_at_fpr_0.001", "recall_at_fpr_0.005", "recall_at_fpr_0.01", "recall_at_fpr_0.05")
 METHODS: tuple[str, ...] = ("t01", "isolation_forest", "isfl_ae")
 NAMES = {"t01": "T01 V2.0 (ours)", "isolation_forest": "IsolationForest", "isfl_ae": "ISFL-AE (TIFS'26)"}
+# What the `clean` condition leaves under <root>/clean/ for the evasion conditions to re-score.
+CLEAN_FIT = {"t01": "trust_pipeline.pt", "encoder": "encoder.pkl", "isolation_forest": "isolation_forest.pkl", "isfl_ae": "isfl_ae.pt"}
+FIT_SOURCE = {"own": "fitted on this condition's stream", "clean": "the `clean` condition's fitted models, re-scored (no re-training)"}
 
 
 def _tag(condition: str) -> str:
@@ -40,6 +50,27 @@ def _tag(condition: str) -> str:
 
 def _result_path(root: Path, condition: str) -> Path:
     return root / f"condition_{_tag(condition)}.parquet.json"
+
+
+def _is_evasion(condition: str) -> bool:
+    return condition.startswith("evade:")
+
+
+def _clean_fit_ready(root: Path, *, baselines: bool = True) -> bool:
+    """Whether the `clean` condition left the fitted models the evasion conditions re-score."""
+    names = CLEAN_FIT.values() if baselines else (CLEAN_FIT["t01"],)
+    return all((root / "clean" / name).exists() for name in names)
+
+
+def _load(path: Path) -> Any:
+    with path.open("rb") as handle:
+        return pickle.load(handle)
+
+
+def _dump(obj: Any, path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("wb") as handle:
+        pickle.dump(obj, handle)
 
 
 def _percent(value: Any) -> str:
@@ -53,13 +84,19 @@ def _insiders_detected(insider_of_keyed: Any, blocked_of_keyed: Any) -> str:
 
 
 def command_worker(args: argparse.Namespace) -> int:
-    import numpy as np
     import torch
 
-    from zt_engine.engine.mock_pep import DecisionAction
     from zt_engine.etl.build_parquet import load_canonical
     from zt_engine.eval.adversarial import apply_condition, keyed_test_mask
-    from zt_engine.eval.baselines import CausalTabularEncoder, evaluate_baseline_risk, run_isfl_ae, run_isolation_forest
+    from zt_engine.eval.baselines import (
+        CausalTabularEncoder,
+        IsflAeFit,
+        IsolationForestFit,
+        evaluate_baseline_risk,
+        run_isfl_ae,
+        run_isolation_forest,
+        score_isfl_ae,
+    )
     from zt_engine.eval.metrics import peak_memory_mb, to_jsonable
     from zt_engine.eval.statistics import test_score_frame, write_test_scores
     from zt_engine.models.base import insider_identity
@@ -72,6 +109,14 @@ def command_worker(args: argparse.Namespace) -> int:
     proc = config["processed_data"]
     if Path(proc["cert_parquet"]).name != Path(proc["cert_full_parquet"]).name:
         raise SystemExit("adversarial runs need the full stream: `cert_parquet` must be the canonical (full) Parquet")
+    evasion, clean_dir = _is_evasion(args.condition), root / "clean"
+    if evasion and not _clean_fit_ready(root, baselines=not args.skip_baselines):
+        wanted = CLEAN_FIT.values() if not args.skip_baselines else (CLEAN_FIT["t01"],)
+        missing = [name for name in wanted if not (clean_dir / name).exists()]
+        raise SystemExit(
+            f"`{args.condition}` re-scores the models fitted under `clean`, but {clean_dir} lacks {missing}: "
+            "run the `clean` condition first (or again, if its result predates this script version)"
+        )
     started = time.perf_counter()
     frame = load_canonical(base / proc["cert_parquet"], base / proc["vocab_maps_json"])
     frame, stats = apply_condition(frame, config, args.condition, seed=seed)
@@ -80,13 +125,20 @@ def command_worker(args: argparse.Namespace) -> int:
     del frame
     gc.collect()
 
-    pipe = TrustPipeline(config).fit(prepared)
+    # Evasion changes the test period only: the model is the clean condition's, not a fresh fit.
+    if evasion:
+        pipe = TrustPipeline.load(clean_dir / CLEAN_FIT["t01"]).attach(prepared)
+    else:
+        pipe = TrustPipeline(config).fit(prepared)
+        if args.condition == "clean":
+            pipe.save(clean_dir / CLEAN_FIT["t01"])
     results, scores = evaluate_cert(pipe, prepared, keep_test_scores=True)
     test_df = prepared.splits.test
     keyed = keyed_test_mask(test_df, config)
     out: dict[str, Any] = {
         "condition": args.condition,
         "manipulation": stats,
+        "model_fit": FIT_SOURCE["clean" if evasion else "own"],
         "t01": {
             **{k: results["test"]["malicious_event"].get(k) for k in HEADLINE},
             "positives": int(keyed.sum()),
@@ -94,7 +146,8 @@ def command_worker(args: argparse.Namespace) -> int:
             "user_detection_rate_at_operating_point": results["pre_exfiltration_lead_time"]["overall"]["user_detection_rate"],
             "per_scenario": results["per_scenario"],
             "test_insiders": results["splits"]["test_insiders"],
-            "fit_seconds": results["fit_seconds"],
+            "fit_seconds": None if evasion else results["fit_seconds"],
+            "fit_source": "clean" if evasion else "own",
         },
     }
     write_test_scores(root / "scores" / f"t01_{_tag(args.condition)}.parquet", scores)
@@ -106,27 +159,56 @@ def command_worker(args: argparse.Namespace) -> int:
         torch.cuda.empty_cache()
 
     if not args.skip_baselines:
-        encoder = CausalTabularEncoder().fit(prepared.splits.train)
+        # The tabular matrix comes from the same train-fitted encoder for every method and condition.
+        encoder_path = clean_dir / CLEAN_FIT["encoder"]
+        if evasion:
+            encoder = _load(encoder_path)
+        else:
+            encoder = CausalTabularEncoder().fit(prepared.splits.train)
+            if args.condition == "clean":
+                _dump(encoder, encoder_path)
         x_all = encoder.transform(prepared.ctx)
         is_small = len(prepared.splits.train) < 300_000
         target_val_fpr = float(config.get("calibration", {}).get("target_val_fpr", 0.01))
         device_name = str(config["project"].get("device", "auto"))
         test_idx = test_df.index.to_numpy()
         for name in ("isolation_forest", "isfl_ae"):
+            fit_source = "clean" if evasion else "own"
+            fit_s = 0.0  # nothing is fitted when the clean model is re-scored
             if name == "isolation_forest":
-                risk, fit_s, score_s = run_isolation_forest(prepared, x_all, seed=seed)
+                if evasion:
+                    fitted = IsolationForestFit.load(clean_dir / CLEAN_FIT[name])
+                    t1 = time.perf_counter()
+                    risk = fitted.score(x_all)
+                    score_s = time.perf_counter() - t1
+                else:
+                    risk, fit_s, score_s, fitted = run_isolation_forest(prepared, x_all, seed=seed, return_fit=True)
+                    if args.condition == "clean":
+                        fitted.save(clean_dir / CLEAN_FIT[name])
             else:
-                risk, fit_s, score_s = run_isfl_ae(
-                    prepared, x_all, device_name=device_name, seed=seed, stage1_epochs=6 if is_small else 10, stage2_epochs=5 if is_small else 8
-                )
+                if evasion:
+                    fitted = IsflAeFit.load(clean_dir / CLEAN_FIT[name], device_name=device_name)
+                    uid_all = fitted.user_ids(prepared.ctx)
+                    t1 = time.perf_counter()
+                    risk = score_isfl_ae(fitted, x_all, uid_all, device_name=device_name)
+                    score_s = time.perf_counter() - t1
+                else:
+                    risk, fit_s, score_s, fitted = run_isfl_ae(
+                        prepared, x_all, device_name=device_name, seed=seed,
+                        stage1_epochs=6 if is_small else 10, stage2_epochs=5 if is_small else 8, return_fit=True,
+                    )
+                    if args.condition == "clean":
+                        fitted.save(clean_dir / CLEAN_FIT[name])
+            del fitted
             entry = evaluate_baseline_risk(name, risk, prepared, fit_seconds=fit_s, score_seconds=score_s, target_val_fpr=target_val_fpr)
             blocked = risk[test_idx][keyed] >= entry["threshold_at_val_1pct_fpr"]
             insider_of_keyed = insider_identity(test_df)[keyed]
             out[name] = {
                 **{k: entry["test"].get(k) for k in HEADLINE},
                 "insiders_detected": _insiders_detected(insider_of_keyed, blocked),
-                "fit_seconds": fit_s,
+                "fit_seconds": fit_s if fit_source == "own" else None,
                 "score_seconds": score_s,
+                "fit_source": fit_source,
             }
             write_test_scores(
                 root / "scores" / f"{name}_{_tag(args.condition)}.parquet",
@@ -145,19 +227,32 @@ def command_worker(args: argparse.Namespace) -> int:
     return 0
 
 
-def command_run(args: argparse.Namespace) -> int:
-    conditions: list[str] = []
-    for name in args.set:
-        conditions += list(CONDITION_SETS[name])
-    if args.conditions:
-        conditions += [part.strip() for part in args.conditions.split(",") if part.strip()]
+def planned_conditions(sets: list[str], extra: str, root: Path, *, resume: bool, baselines: bool = True) -> list[str]:
+    """The conditions still to run, in order: `clean` first whenever an evasion condition is among them."""
+    conditions = [condition for name in sets for condition in CONDITION_SETS[name]]
+    conditions += [part.strip() for part in extra.split(",") if part.strip()]
     if not conditions:
         raise SystemExit("no condition: give --set main|appendix|evasion and/or --conditions")
-    if args.resume:
-        done = [c for c in conditions if _result_path(args.root, c).exists()]
+    conditions = list(dict.fromkeys(conditions))
+    needs_clean = any(_is_evasion(c) for c in conditions)
+    if needs_clean and "clean" not in conditions:
+        conditions.insert(0, "clean")  # the evasion conditions re-score the models fitted under `clean`
+    if resume:
+        # `clean` only counts as done when its fitted models are on disk too (they postdate its first results).
+        def complete(condition: str) -> bool:
+            return _result_path(root, condition).exists() and (
+                condition != "clean" or not needs_clean or _clean_fit_ready(root, baselines=baselines)
+            )
+
+        done = [c for c in conditions if complete(c)]
         conditions = [c for c in conditions if c not in done]
         if done:
             print(f"[adversarial] resuming: {done} already complete", flush=True)
+    return conditions
+
+
+def command_run(args: argparse.Namespace) -> int:
+    conditions = planned_conditions(args.set, args.conditions, args.root, resume=args.resume, baselines=not args.skip_baselines)
     (args.root / "scores").mkdir(parents=True, exist_ok=True)
     failed: list[str] = []
     for condition in conditions:
@@ -197,7 +292,9 @@ def command_collect(args: argparse.Namespace) -> int:
         "Same protocol as the main run for every condition (strict temporal split, val-calibrated thresholds, unseen users held out). "
         "`poison:ρ` = ρ of each *seen* test insider's own training-period events turned into rehearsals of their attack; "
         "`global:ρ` = ρ of every seen user's training-period events; `evade:*` = the attack at test time, one per day (`slow`) "
-        "and/or wrapped in benign cover traffic (`cover`). T01, IsolationForest and ISFL-AE are all fitted on the manipulated stream.",
+        "and/or wrapped in benign cover traffic (`cover`). The poisoning conditions fit T01, IsolationForest and ISFL-AE on "
+        "the poisoned stream; the evasion conditions change the test period only and re-score the models fitted under `clean` "
+        "(nothing is re-trained, so they differ from `clean` by the manipulation alone).",
         "",
         "| Condition | " + " | ".join(f"{NAMES[m]}: AUC · PR · R@0.1% · R@1% · insiders" for m in METHODS) + " | poisoned rows |",
         "| --- | " + " | ".join("---" for _ in range(len(METHODS) + 1)) + " |",
@@ -213,6 +310,9 @@ def command_collect(args: argparse.Namespace) -> int:
             )
         rows = record["manipulation"].get("poisoned_rows", record["manipulation"].get("cover", {}).get("inserted_rows", 0))
         lines.append(f"| `{condition}` | " + " | ".join(cells) + f" | {rows} |")
+    lines += ["", "## Model fit per condition", ""]
+    for condition in order:
+        lines.append(f"- `{condition}`: {results[condition].get('model_fit', FIT_SOURCE['own'])}")
     lines += ["", "## Seen test insiders poisoned (per condition)", ""]
     for condition in order:
         record = results[condition]["manipulation"]

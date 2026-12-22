@@ -95,8 +95,10 @@ def main() -> None:
     device_name = str(config["project"].get("device", "auto"))
     target_val_fpr = float(config.get("calibration", {}).get("target_val_fpr", 0.01))
     m3_cfg = config.get("models", {}).get("m3_behavior", {})
-    seq_epochs = int(m3_cfg.get("epochs", 10))
-    seq_samples = int(m3_cfg.get("samples_per_epoch", 38_400))
+    # A config may leave these empty (the engine then trains by `steps_per_epoch`): the sequence baselines
+    # budget by samples, so they take the same defaults as their own signatures.
+    seq_epochs = int(m3_cfg.get("epochs") or 10)
+    seq_samples = int(m3_cfg.get("samples_per_epoch") or 38_400)
 
     proc, out_cfg = config["processed_data"], config["outputs"]
     out_dir = base / out_cfg["dir"]

@@ -163,21 +163,102 @@ def test_significance_script_reads_a_run_directory(tmp_path) -> None:
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     y, users, strong, weak, _ = _population(seed=4, users=30)
+    scenario = np.where(y, np.where(np.cumsum(y) % 2, 2, 1), 0)  # the positives split over two scenarios
     test_df = pd.DataFrame(
         {"timestamp": pd.to_datetime("2011-01-01") + pd.to_timedelta(np.arange(len(y)), unit="min"), "subject_id": users,
-         "eval_insider_id": ["" if not hit else "insider" for hit in y], "eval_scenario_id": np.where(y, 1, 0),
+         "eval_insider_id": ["" if not hit else "insider" for hit in y], "eval_scenario_id": scenario,
          "eval_is_malicious_event": y, "eval_is_insider_window": False}
     )
     write_test_scores(tmp_path / "test_scores_t01.parquet", test_score_frame(test_df, {"risk_rank": strong, "m1_identity": np.ones(len(y))}))
     write_test_scores(tmp_path / "test_scores_gids_lite.parquet", test_score_frame(test_df, {"score": weak}))
     columns = module.score_columns(tmp_path)
     assert columns == {"t01": ("test_scores_t01.parquet", "risk_rank"), "gids_lite": ("test_scores_gids_lite.parquet", "score")}
-    report = module.report_one(tmp_path, resamples=40, seed=1)
+    report = module.report_one(tmp_path, resamples=40, seed=1, exclude_scenario=2)
     saved = json.loads((tmp_path / "significance.json").read_text(encoding="utf-8"))
     assert saved["positives"] == int(y.sum()) and set(saved["delong_roc"]) == {"gids_lite"}
     assert saved["delong_roc"]["gids_lite"]["p"] < 0.01  # the strong score separates what the weak one does not
+    metrics = list(saved["point"]["t01"])
+    # Two Holm families: every p_gap of the table together, the DeLong tests (ROC AUC only) together; raw and adjusted both on record.
+    assert set(saved["holm"]["p_gap"]) == {f"gids_lite|{metric}" for metric in metrics} and set(saved["holm"]["delong"]) == {"gids_lite"}
+    assert saved["holm"]["delong"]["gids_lite"] == saved["delong_roc"]["gids_lite"]["p"]  # one test in its family: unchanged
+    for metric in metrics:
+        assert saved["holm"]["p_gap"][f"gids_lite|{metric}"] >= saved["bootstrap"]["gids_lite"][metric]["p_gap"]
+    # The second block, from the same persisted scores: the insiders of scenario 2 left out.
+    excluded = saved[module.EXCLUDED]
+    assert excluded["positives"] == int(((scenario == 1) & y).sum()) and excluded["scenario"] == 2
+    assert excluded["events"] == int((scenario != 2).sum()) and set(excluded["holm"]) == {"p_gap", "delong"}
     text = (tmp_path / "significance.md").read_text(encoding="utf-8")
     assert "T01 (ours)" in text and "GIDS-Lite (ACM CCS'26)" in text and "## recall_at_fpr_0.001" in text
+    assert text.count("p_DeLong raw / Holm") == 2  # the ROC table of each block, and nothing else: DeLong is defined for ROC curves only
+    assert "### roc_auc" in text and "\n## roc_auc\n" in text  # the excluded block hangs one level higher
+    assert text.count(f"# Significance excluding scenario 2 ({excluded['positives']} positives)") == 1
+    # A scenario without positives adds nothing.
+    plain = module.report_one(tmp_path, resamples=40, seed=1, exclude_scenario=5)
+    assert module.EXCLUDED not in plain and (tmp_path / "significance.md").read_text(encoding="utf-8").count("p_DeLong raw / Holm") == 1
+    assert "positivitives" not in text
     (tmp_path / "test_scores_t01.parquet").unlink()
     with pytest.raises(SystemExit):
         module.score_columns(tmp_path)
+
+
+def test_holm_bonferroni_adjusts_each_family_step_down() -> None:
+    from zt_engine.eval.statistics import holm_bonferroni
+
+    assert holm_bonferroni({"a": 0.01, "b": 0.04, "c": 0.03}) == {"a": 0.03, "c": 0.06, "b": 0.06}
+    assert holm_bonferroni({"x": 0.2, "y": 0.6}) == {"x": 0.4, "y": 0.6}
+    assert holm_bonferroni({"a": 0.5, "b": 0.7}) == {"a": 1.0, "b": 1.0}  # capped, and never smaller than a larger raw p
+    assert holm_bonferroni({"only": 0.9}) == {"only": 0.9} and holm_bonferroni({}) == {}
+    partial = holm_bonferroni({"gone": float("nan"), "kept": 0.01, "none": None})  # undefined tests do not enlarge the family
+    assert partial["kept"] == 0.01 and np.isnan(partial["gone"]) and np.isnan(partial["none"])
+
+
+def test_a_tied_gap_is_no_evidence_of_a_difference() -> None:
+    """The sign share with ties on one side only read 999 ties and one negative gap as p = 0.002;
+    a tie counts on both sides now, so it is p = 1 - as the interval of the gap says."""
+    users = np.repeat([f"u{i:02d}" for i in range(20)], 51)
+    y = np.tile(np.r_[True, np.zeros(50, dtype=bool)], 20)
+    perfect = y.astype(float)
+    same = paired_user_bootstrap(y, users, {"ours": perfect, "rival": perfect.copy()}, n_resamples=300, seed=3, reference="ours", metrics=("roc_auc",))
+    gap = same["rival"]["roc_auc"]
+    assert gap["gap_ties"] == 300 and gap["p_gap"] == 1.0 and gap["gap_ci_low"] == gap["gap_ci_high"] == 0.0
+    # The rival misses the positive of one user: below reference in every resample that draws her, tied otherwise.
+    weaker = perfect.copy()
+    weaker[0] = 0.0
+    mixed = paired_user_bootstrap(y, users, {"ours": perfect, "rival": weaker}, n_resamples=300, seed=3, reference="ours", metrics=("roc_auc",))
+    gap = mixed["rival"]["roc_auc"]
+    assert gap["gap_ties"] > 0 and gap["gap_ci_low"] <= 0.0 <= gap["gap_ci_high"]
+    assert gap["p_gap"] == pytest.approx(min(1.0, 2.0 * (gap["gap_ties"] + 1.0) / (gap["resamples"] + 1.0)))
+    assert gap["p_gap"] > 0.05  # a difference that vanishes in a third of the resamples is not significant
+
+
+def test_report_resamples_insiders_not_accounts() -> None:
+    """The bootstrap block is the answer-key owner: an insider's events recorded under a borrowed
+    account stay in the insider's block."""
+    from unittest.mock import patch
+
+    from zt_engine.eval import statistics
+    from zt_engine.eval.statistics import significance_report, test_score_frame
+
+    test_df = pd.DataFrame(
+        {
+            "timestamp": pd.to_datetime("2011-01-01") + pd.to_timedelta(np.arange(400), unit="min"),
+            "subject_id": ["acctA"] * 100 + ["acctB"] * 100 + [f"u{i:02d}" for i in range(200)],
+            "eval_insider_id": ["ins"] * 200 + [""] * 200,  # one insider, two accounts
+            "eval_scenario_id": np.r_[np.ones(200, dtype=int), np.zeros(200, dtype=int)],
+            "eval_is_malicious_event": np.r_[np.arange(200) % 10 == 0, np.zeros(200, dtype=bool)],
+            "eval_is_insider_window": False,
+        }
+    )
+    rng = np.random.RandomState(0)
+    scores = test_score_frame(test_df, {"ours": rng.rand(400), "rival": rng.rand(400)})
+    assert scores["insider"].nunique() == 201  # the insider once, although two accounts recorded her events
+    original, seen = statistics.paired_user_bootstrap, {}
+
+    def spy(y, users, *args, **kwargs):
+        seen["users"] = np.asarray(users).copy()
+        return original(y, users, *args, **kwargs)
+
+    with patch.object(statistics, "paired_user_bootstrap", spy):
+        report = significance_report(scores, reference="ours", n_resamples=10)
+    assert pd.Series(seen["users"]).nunique() == 201 and "ins" in set(pd.Series(seen["users"]))
+    assert report["users"] == 201 and set(report["holm"]) == {"p_gap", "delong"}
