@@ -45,6 +45,7 @@ CODE_DTYPES: dict[str, str] = {
     "asset_id": "int32",
     "source_type": "int8",
     "subject_supervisor_id": "int16",
+    "eval_insider_id": "int16",  # eval-only: the insider behind a malicious / insider-window event, -1 = none
     "asset_sensitivity": "int8",
 }
 SPEDIA_DOMAINS: tuple[str, ...] = (UNLABELED_DOMAIN, *sorted(_PARTITION_DOMAIN.values()))
@@ -63,16 +64,22 @@ def _enum_vocab() -> dict[str, list[str]]:
     }
 
 
+def _subject_codes(values: pd.Series, users: list[str]) -> np.ndarray:
+    """Codes of user names in the subject vocabulary; the empty name (no user) is `-1`."""
+    names = values.astype(str)
+    return np.where(names == "", -1, pd.Categorical(names, categories=users).codes)
+
+
 def _encode(df: pd.DataFrame, dataset_key: str, vocab: dict[str, Any]) -> pd.DataFrame:
     out = pd.DataFrame(index=df.index)
     for col in ENUM_COLUMNS:
         out[col] = pd.Categorical(df[col].astype(str), categories=vocab["enums"][col]).codes
     for col in DICT_COLUMNS:
         out[col] = pd.Categorical(df[col].astype(str), categories=vocab["datasets"][dataset_key][col]).codes
-    sup = df["subject_supervisor_id"].astype(str)
-    out["subject_supervisor_id"] = np.where(
-        sup == "", -1, pd.Categorical(sup, categories=vocab["datasets"][dataset_key]["subject_id"]).codes
-    )
+    users = vocab["datasets"][dataset_key]["subject_id"]
+    out["subject_supervisor_id"] = _subject_codes(df["subject_supervisor_id"], users)
+    if "eval_insider_id" in df:
+        out["eval_insider_id"] = _subject_codes(df["eval_insider_id"], users)
     out["asset_sensitivity"] = df["asset_sensitivity"].astype("int8")
     out["timestamp"] = df["timestamp"].astype("datetime64[s]")
     out["device_alert_level"] = df["device_alert_level"].astype("float32")
@@ -83,6 +90,11 @@ def _encode(df: pd.DataFrame, dataset_key: str, vocab: dict[str, Any]) -> pd.Dat
         if col not in out.columns and col not in ("event_id",):
             out[col] = df[col]
     for col, dtype in CODE_DTYPES.items():
+        if col not in out:  # e.g. the SPEDIA frame has no insider attribution
+            continue
+        # -1 marks "absent"; anything above the dtype range would wrap silently.
+        if len(out[col]) and int(out[col].max()) > np.iinfo(dtype).max:
+            raise ValueError(f"{col}: more distinct values than {dtype} can address (got code {int(out[col].max())})")
         out[col] = out[col].astype(dtype)
     if "event_seq" in out:
         out["event_seq"] = out["event_seq"].astype("int32")
@@ -102,10 +114,11 @@ def _decode(df: pd.DataFrame, dataset_key: str, vocab: dict[str, Any]) -> pd.Dat
     for col in DICT_COLUMNS:
         if col in out:
             out[col] = pd.Categorical.from_codes(out[col].to_numpy(), vocab["datasets"][dataset_key][col])
-    if "subject_supervisor_id" in out:
-        sup = out["subject_supervisor_id"].astype("int32").to_numpy()
-        users = np.asarray(vocab["datasets"][dataset_key]["subject_id"], dtype=object)
-        out["subject_supervisor_id"] = pd.Categorical(np.where(sup >= 0, users[np.clip(sup, 0, None)], ""))
+    users = np.asarray(vocab["datasets"][dataset_key]["subject_id"], dtype=object)
+    for col in ("subject_supervisor_id", "eval_insider_id"):
+        if col in out:
+            codes = out[col].astype("int32").to_numpy()
+            out[col] = pd.Categorical(np.where(codes >= 0, users[np.clip(codes, 0, None)], ""))
     return out
 
 
@@ -156,18 +169,32 @@ def _null_rates(df: pd.DataFrame) -> dict[str, float]:
 
 def _cert_summary(df: pd.DataFrame) -> dict[str, Any]:
     scenario = df["eval_scenario_id"]
-    hits = df[df["eval_is_malicious_event"]].groupby(scenario[df["eval_is_malicious_event"]]).size()
+    keyed = df["eval_is_malicious_event"]
+    hits = df[keyed].groupby(scenario[keyed]).size()
     window = df[df["eval_is_insider_window"]].groupby(scenario[df["eval_is_insider_window"]]).size()
+    owner = df["eval_insider_id"].astype(str)
+    borrowed = keyed & (owner != df["subject_id"].astype(str))
+    source = df["source_type"].astype(str)
     return {
         "rows": int(len(df)),
         "unique_users": int(df["subject_id"].nunique()),
-        "unique_insiders": int(df.loc[df["eval_scenario_id"] > 0, "subject_id"].nunique()),
+        "unique_insiders": int(owner[owner != ""].nunique()),
+        "insiders_by_scenario": {
+            int(s): sorted(set(owner[keyed & (scenario == s)])) for s in sorted(set(scenario[keyed]))
+        },
         "time_range": [str(df["timestamp"].min()), str(df["timestamp"].max())],
         "rows_by_source": {k: int(v) for k, v in df["source_type"].value_counts().items()},
         "malicious_event_hits_by_scenario": {int(k): int(v) for k, v in hits.items()},
-        "malicious_event_hits_total": int(df["eval_is_malicious_event"].sum()),
+        # Per source table: the `http` / `email` rows of an answer file never enter the control plane.
+        "malicious_event_hits_by_scenario_and_source": {
+            int(s): {src: int(v) for src, v in source[keyed & (scenario == s)].value_counts().items()}
+            for s in sorted(set(scenario[keyed]))
+        },
+        "malicious_event_hits_total": int(keyed.sum()),
         "insider_window_hits_by_scenario": {int(k): int(v) for k, v in window.items()},
         "insider_window_hits_total": int(df["eval_is_insider_window"].sum()),
+        # Impersonation (r6.2 S3): answer-keyed events recorded under a borrowed, non-insider account.
+        "borrowed_account_events": {"count": int(borrowed.sum()), "accounts": sorted(set(df.loc[borrowed, "subject_id"].astype(str)))},
         "decoy_hits": {
             "benign": int((df["eval_is_decoy_hit"] & ~df["eval_is_insider_window"]).sum()),
             "insider_window": int((df["eval_is_decoy_hit"] & df["eval_is_insider_window"]).sum()),
@@ -191,10 +218,20 @@ def build_all_parquets(config: dict[str, Any], *, base_dir: str | Path = ".") ->
     dataset_tag = str(raw_cfg.get("cert_dataset_tag", CERT_DATASET_TAG))  # "5.2" (default) or "6.2"
 
     # ---- CERT ------------------------------------------------------------------------------
-    chunks = list(iter_cert_canonical_chunks(base / raw_cfg["cert_r52_dir"], dataset_tag=dataset_tag))
+    string_cols = ("subject_id", "host_id", "asset_id", "subject_domain", "subject_role_tier", "source_type")
+    # Each chunk is categorised as it arrives: it then holds one string object per distinct value
+    # instead of one per cell (the 4,000-user stream has ~7M cells per column), which is what keeps
+    # the accumulated stream small enough for a 16 GB ETL machine.
+    chunks = []
+    for chunk in iter_cert_canonical_chunks(base / raw_cfg["cert_r52_dir"], dataset_tag=dataset_tag):
+        for col in string_cols:
+            chunk[col] = chunk[col].astype("category")
+        chunks.append(chunk)
+    # Categories differ from chunk to chunk, so the concatenation is an object column that shares
+    # those few string objects; the re-categorisation below then allocates no new strings.
     cert = pd.concat(chunks, ignore_index=True)
     del chunks
-    for col in ("subject_id", "host_id", "asset_id", "subject_domain", "subject_role_tier", "source_type"):
+    for col in string_cols:
         cert[col] = cert[col].astype("category")
     cert = cert.sort_values(["subject_id", "timestamp"], kind="stable").reset_index(drop=True)
     # Global event sequence number: lets the MVP subset address rows of the full stream.
@@ -217,12 +254,22 @@ def build_all_parquets(config: dict[str, Any], *, base_dir: str | Path = ".") ->
 
     ldap = load_point_in_time_ldap(base / raw_cfg["cert_r52_dir"] / "LDAP")
     insiders, _ = load_cert_answers(base / raw_cfg["cert_r52_dir"] / "answers", dataset_tag=dataset_tag)
+    borrowed = sorted(
+        set(
+            cert.loc[
+                cert["eval_is_malicious_event"]
+                & (cert["eval_insider_id"].astype(str) != cert["subject_id"].astype(str)),
+                "subject_id",
+            ].astype(str)
+        )
+    )
     mvp_users = select_stratified_mvp_users(
         ldap,
         insiders,
         total_users=int(sampling.get("total_users", 300)),
         seed=seed,
         preserve_supervisors=bool(sampling.get("preserve_supervisors", True)),
+        must_include=borrowed,
     )
     mvp = cert[cert["subject_id"].astype(str).isin(mvp_users)].copy()
     cert_out, mvp_out = _encode(cert, CERT_KEY, vocab), _encode(mvp, CERT_KEY, vocab)
@@ -232,9 +279,11 @@ def build_all_parquets(config: dict[str, Any], *, base_dir: str | Path = ".") ->
     vocab_path.parent.mkdir(parents=True, exist_ok=True)
     vocab_path.write_text(json.dumps(vocab, ensure_ascii=False, indent=1), encoding="utf-8")
 
+    tag_key = "r" + dataset_tag.replace(".", "")  # audit labels: `cert_r52_*` (r5.2), `cert_r62_*` (r6.2)
+    full_key, mvp_key = f"cert_{tag_key}_canonical", f"cert_{tag_key}_mvp300"
     outputs = {
-        "cert_r52_canonical": (cert_out, proc_cfg["cert_full_parquet"], CERT_KEY),
-        "cert_r52_mvp300": (mvp_out, proc_cfg["cert_parquet"], CERT_KEY),
+        full_key: (cert_out, proc_cfg["cert_full_parquet"], CERT_KEY),
+        mvp_key: (mvp_out, proc_cfg["cert_parquet"], CERT_KEY),
         "spedia_canonical": (spedia_out, proc_cfg["spedia_parquet"], SPEDIA_KEY),
     }
     audit: dict[str, Any] = {"generated_at": datetime.now(timezone.utc).isoformat(), "datasets": {}}
@@ -243,15 +292,19 @@ def build_all_parquets(config: dict[str, Any], *, base_dir: str | Path = ".") ->
         write_parquet(frame, path)
         audit["datasets"][name] = {"file": rel, "size_mb": mb(path), "rows": int(len(frame))}
     audit["total_size_mb"] = round(sum(d["size_mb"] for d in audit["datasets"].values()), 3)
-    audit["datasets"]["cert_r52_canonical"].update(_cert_summary(cert))
-    audit["datasets"]["cert_r52_mvp300"].update(_cert_summary(mvp))
-    audit["datasets"]["cert_r52_canonical"]["sup_pc_truth_hits_by_scenario"] = {int(k): int(v) for k, v in sup_pc_hits.items()}
-    audit["datasets"]["cert_r52_mvp300"]["selected_users"] = {
+    audit["cert_dataset_tag"] = dataset_tag
+    audit["insider_window_rows_repaired"] = int(insiders.attrs.get("repaired_window_rows", 0))
+    audit["datasets"][full_key].update(_cert_summary(cert))
+    audit["datasets"][mvp_key].update(_cert_summary(mvp))
+    audit["datasets"][full_key]["sup_pc_truth_hits_by_scenario"] = {int(k): int(v) for k, v in sup_pc_hits.items()}
+    own_rows = mvp["eval_insider_id"].astype(str) == mvp["subject_id"].astype(str)  # the insiders' own events
+    audit["datasets"][mvp_key]["selected_users"] = {
         "total": int(mvp["subject_id"].nunique()),
-        "insiders": int(mvp.loc[mvp["eval_scenario_id"] > 0, "subject_id"].nunique()),
+        "insiders": int(mvp.loc[mvp["eval_insider_id"].astype(str) != "", "eval_insider_id"].nunique()),
         "insiders_by_role_tier": {
             str(k): int(v)
-            for k, v in mvp[mvp["eval_scenario_id"] > 0].groupby("subject_role_tier", observed=True)["subject_id"].nunique().items()
+            for k, v in mvp[own_rows & (mvp["eval_scenario_id"] > 0)]
+            .groupby("subject_role_tier", observed=True)["subject_id"].nunique().items()
         },
         "benign_by_role_tier": {
             str(k): int(v)
@@ -264,7 +317,7 @@ def build_all_parquets(config: dict[str, Any], *, base_dir: str | Path = ".") ->
         },
     }
     test_end = pd.Timestamp(config["split"]["test"][1]) + pd.Timedelta(days=1)
-    audit["datasets"]["cert_r52_canonical"]["rows_beyond_test_window"] = int((cert["timestamp"] >= test_end).sum())
+    audit["datasets"][full_key]["rows_beyond_test_window"] = int((cert["timestamp"] >= test_end).sum())
     sp = spedia
     audit["datasets"]["spedia_canonical"].update(
         {
@@ -279,7 +332,7 @@ def build_all_parquets(config: dict[str, Any], *, base_dir: str | Path = ".") ->
             "domains": {str(k): int(v) for k, v in sp["subject_domain"].value_counts().items()},
         }
     )
-    for key, frame in (("cert_r52_canonical", cert), ("cert_r52_mvp300", mvp), ("spedia_canonical", spedia)):
+    for key, frame in ((full_key, cert), (mvp_key, mvp), ("spedia_canonical", spedia)):
         audit["datasets"][key]["null_rates"] = _null_rates(frame)
     audit_path = base / proc_cfg["etl_audit_json"]
     audit_path.write_text(json.dumps(audit, ensure_ascii=False, indent=2), encoding="utf-8")

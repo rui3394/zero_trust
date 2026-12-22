@@ -35,6 +35,10 @@ GRAPH_CONTEXT_FIELDS: tuple[str, ...] = (
 # Evaluation / ground-truth columns must start with this prefix and never enter model features
 EVAL_PREFIX: str = "eval_"
 
+# Insider scenarios the evaluation enumerates. CERT r5.2 ships 1-4, r6.2 adds 5 (a release without a
+# scenario simply has no answer file, so it is never reported). Never spell this range out again.
+CERT_SCENARIOS: tuple[int, ...] = (1, 2, 3, 4, 5)
+
 # Cheat keywords found in CERT r5.2 URLs/subjects that are prohibited in the main pipeline
 FORBIDDEN_CHEAT_KEYWORDS: tuple[str, ...] = (
     "wikileaks",

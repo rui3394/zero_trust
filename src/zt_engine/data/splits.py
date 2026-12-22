@@ -34,6 +34,7 @@ HOST_CLASS_NAMES = {
     HOST_CLASS_OTHER_DEDICATED: "stranger_on_other_dedicated",
     HOST_CLASS_SHARED: "shared_or_established",
 }
+SHARE_CELLS = 8_000_000  # cells of one `(accounts, positions)` trailing-share block (64 MB) of a host
 
 # Columns produced here in addition to the 6 graph-context fields.
 EXTRA_CONTEXT_FIELDS: tuple[str, ...] = (
@@ -194,9 +195,15 @@ def fit_subject_tree_depth(train_df: pd.DataFrame) -> dict[str, int]:
 
 
 def fit_train_only_artifacts(train_df: pd.DataFrame, *, owner_threshold: float = 0.60) -> dict[str, Any]:
-    """Fit every train-only lookup used for context injection (`dedicated_owner_pc` and friends)."""
-    train_df = train_df.copy()
-    train_df.attrs["split"] = "train"
+    """Fit every train-only lookup used for context injection (`dedicated_owner_pc` and friends).
+
+    The frame is copied only when it is not already tagged as the train partition: the tag is what
+    `fit_dedicated_owner_pc` checks, so a caller that hands over a private, already-tagged frame (the
+    pipeline's train slice) is not charged a second copy of the largest frame of the run.
+    """
+    if train_df.attrs.get("split") != "train":
+        train_df = train_df.copy()
+        train_df.attrs["split"] = "train"
     owner_pc_map = fit_dedicated_owner_pc(train_df, threshold=owner_threshold)
     return {
         "owner_pc_map": owner_pc_map,
@@ -357,31 +364,41 @@ def _causal_host_relations(df: pd.DataFrame) -> dict[str, np.ndarray]:
         length = b - a
         actors, inv = np.unique(u_sorted[a:b], return_inverse=True)
         total = np.minimum(pos - a, HOST_TRAILING_WINDOW)
-        shares = np.zeros((len(actors), length))
+        # Each actor's positions on the host: the per-position window counts are searchsorted on these
+        # and never depend on how the positions are grouped, so the host is processed in slices of at
+        # most `SHARE_CELLS / actors` positions. One `(actors, length)` matrix for a shared lab PC
+        # (thousands of accounts, hundreds of thousands of events) would otherwise take gigabytes.
+        positions = [pos[inv == k] for k in range(len(actors))]
         cum = np.zeros(length)
-        for k in range(len(actors)):
-            idx = pos[inv == k]
-            # actor events inside the trailing window (positions p - window < q < p)
-            # actor events q with pos - window <= q < pos (idx >= a, so the lower bound is exact)
-            inside = np.searchsorted(idx, pos, "left") - np.searchsorted(idx, pos - HOST_TRAILING_WINDOW, "left")
-            shares[k] = inside / np.maximum(total, 1)
+        for k, idx in enumerate(positions):
             cum[inv == k] = np.arange(len(idx))
         rows = order[a:b]
-        column = np.arange(length)
-        diag = shares[inv, column]
-        out["own_share"][rows] = diag
         out["cum_share"][rows] = cum / np.maximum(pos - a, 1)
         out["enough"][rows] = total >= HOST_MIN_EVENTS
-        if len(actors) > 1:
-            others = shares.copy()
-            others[inv, column] = 0.0
-            out["other_dom"][rows] = others.max(axis=0) >= DOMINANT_SHARE
-        where = np.searchsorted(actors, s_sorted[a:b])
-        where = np.minimum(where, len(actors) - 1)
-        matched = (actors[where] == s_sorted[a:b]) & (s_sorted[a:b] != "")
-        supervisor_share = np.zeros(length)
-        supervisor_share[matched] = shares[where[matched], column[matched]]
-        out["sup_dom"][rows] = supervisor_share >= DOMINANT_SHARE
+        s_host = s_sorted[a:b]
+        where = np.minimum(np.searchsorted(actors, s_host), len(actors) - 1)
+        matched = (actors[where] == s_host) & (s_host != "")
+        block = max(1, min(length, -(-SHARE_CELLS // len(actors))))
+        for start in range(0, length, block):
+            stop = min(start + block, length)
+            at, window = pos[start:stop], total[start:stop]
+            column = np.arange(stop - start)
+            shares = np.zeros((len(actors), stop - start))
+            for k, idx in enumerate(positions):
+                # actor events inside the trailing window (positions p - window < q < p)
+                # actor events q with pos - window <= q < pos (idx >= a, so the lower bound is exact)
+                inside = np.searchsorted(idx, at, "left") - np.searchsorted(idx, at - HOST_TRAILING_WINDOW, "left")
+                shares[k] = inside / np.maximum(window, 1)
+            rows_b = rows[start:stop]
+            out["own_share"][rows_b] = shares[inv[start:stop], column]
+            if len(actors) > 1:
+                others = shares.copy()
+                others[inv[start:stop], column] = 0.0
+                out["other_dom"][rows_b] = others.max(axis=0) >= DOMINANT_SHARE
+            hit = matched[start:stop]
+            supervisor_share = np.zeros(stop - start)
+            supervisor_share[hit] = shares[where[start:stop][hit], column[hit]]
+            out["sup_dom"][rows_b] = supervisor_share >= DOMINANT_SHARE
     return out
 
 
@@ -462,9 +479,12 @@ def apply_train_fitted_context(
 
     `df` must be the full chronological stream (all users, all periods): the injected features are
     strictly causal streaming states, so an event only ever sees its own past.
+
+    The result is chronological with a fresh `RangeIndex`: every causal pass below reorders the frame
+    anyway, so the caller gets the copy that sort makes and never needs a second one.
     """
     stats = baseline_stats or {}
-    ordered = df.sort_values("timestamp", kind="stable")
+    ordered = df.sort_values("timestamp", kind="stable").reset_index(drop=True)
     ordered.attrs["_owner_map"] = dict(owner_pc_map)
     ordered.attrs["_host_domain_map"] = dict(stats.get("host_domain_map", {}))
     ordered.attrs["_depth_map"] = dict(stats.get("tree_depth", {}))

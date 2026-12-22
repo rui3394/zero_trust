@@ -94,6 +94,7 @@ FIT_POOL_FACTOR = 8  # rows per bucket offered to the forests = FIT_POOL_FACTOR 
 WALK_ROWS = 8192  # rows per chunk of the grouped batch walk
 WALK_GROUP_TREES = 8  # trees walked together per step of the batch path
 WALK_WIDE_ROWS = 256  # up to this many rows, every tree is walked together (the single-request path)
+SCORE_ROWS = 262_144  # rows per scoring pass (block, projections and path lengths are per-row)
 DEFAULT_RAW_TREES = 96
 DEFAULT_PROJ_GROUPS = 4
 DEFAULT_TREES_PER_PROJ = 8
@@ -207,19 +208,22 @@ def _walk(forest: _PackedForest, x: np.ndarray) -> np.ndarray:
 
     Few rows (the single-request path): every tree is walked at once. Large batches: trees are
     walked `WALK_GROUP_TREES` at a time, which keeps every gather inside a small, cache-resident
-    part of the forest and is about twice as fast as the all-trees layout.
+    part of the forest and is about twice as fast as the all-trees layout. Path lengths are summed
+    per row inside each chunk of rows, so no `(rows, trees)` matrix ever spans the whole frame; each
+    row is summed over the same `trees` entries in the same order whatever the chunk size.
     """
     x = np.ascontiguousarray(x, dtype=np.float32)
     n, width = x.shape
     trees = len(forest.roots)
     group = trees if n <= WALK_WIDE_ROWS else WALK_GROUP_TREES
     chunk = n if n <= WALK_WIDE_ROWS else WALK_ROWS
-    lengths = np.empty((n, trees), dtype=np.float64)
+    total = np.empty(n, dtype=np.float64)
     rows = np.arange(min(n, chunk), dtype=np.int64)
     for start in range(0, n, chunk):
         stop = min(start + chunk, n)
         flat = x[start:stop].ravel()
         base = (rows[: stop - start] * width)[:, None]
+        lengths = np.empty((stop - start, trees), dtype=np.float64)
         for first in range(0, trees, group):
             last = min(first + group, trees)
             node = np.tile(forest.roots[first:last], (stop - start, 1))
@@ -227,8 +231,8 @@ def _walk(forest: _PackedForest, x: np.ndarray) -> np.ndarray:
                 # float32 <= float64: numpy promotes the feature to float64 for every comparison
                 goes_left = flat[base + forest.feature[node]] <= forest.threshold[node]
                 node = forest.children[2 * node + goes_left]
-            lengths[start:stop, first:last] = forest.depth[node] + forest.path_length[forest.leaf_samples[node] - 1]
-    total = lengths.sum(axis=1)
+            lengths[:, first:last] = forest.depth[node] + forest.path_length[forest.leaf_samples[node] - 1]
+        total[start:stop] = lengths.sum(axis=1)
     return -(2.0 ** (-total / forest.norm))
 
 
@@ -505,9 +509,16 @@ class JointIsolationModel(BaseTrustModel):
         for bucket, rows in self._assignments(role):
             if bucket.forest is None:
                 continue
-            part = c if len(rows) == n else {key: values[rows] for key, values in c.items()}  # a single request: no copy
-            score[rows] = _walk(bucket.forest, self._block(part, None if state_vec is None else state_vec[rows], bucket))
             roles = role[rows]
+            # Standardization, the projection nets (per-sample LayerNorm) and the tree walk are all
+            # per-row, so the frame is scored in passes of `SCORE_ROWS` rows: the float64 block, its
+            # projections and the path lengths never exist for the whole frame at once.
+            for start in range(0, len(rows), SCORE_ROWS):
+                part = rows[start : start + SCORE_ROWS]
+                whole = len(rows) == n and len(part) == n  # the bucket is the frame (one request): no copy
+                columns = c if whole else {key: values[part] for key, values in c.items()}
+                states = None if state_vec is None else (state_vec if whole else state_vec[part])
+                score[part] = _walk(bucket.forest, self._block(columns, states, bucket))
             for tier in sorted(set(roles)):
                 at = rows[roles == tier]
                 xs, qs = bucket.tail.get(tier, bucket.tail_global)
@@ -518,7 +529,7 @@ class JointIsolationModel(BaseTrustModel):
         unseen = ~np.isin(c["action_canonical"], self.train_actions)
         confidence = np.where(unseen, UNSEEN_ACTION_CONFIDENCE, SEEN_ACTION_CONFIDENCE)
         scores = FrameScores(
-            trust=trust, confidence=confidence, hard_gate=np.zeros(n, dtype=bool), reasons=[[] for _ in range(n)],
+            trust=trust, confidence=confidence, hard_gate=np.zeros(n, dtype=bool),
             extras={"isolation_score": score, "tail_quantile": quantile},
         )
         scores.add_reason(tail_depth > 0, "m6_joint_context_isolation_outlier")

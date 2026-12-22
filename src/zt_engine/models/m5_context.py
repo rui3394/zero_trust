@@ -34,6 +34,7 @@ IF_MAX_SAMPLES = 60_000  # normal train events scored for the per-role tail refe
 IF_REF_POINTS = 50_000  # ... of which each reference keeps at most this many (sorted, thinned)
 IF_TREES = 100
 IF_MAX_SAMPLES_PER_TREE = 16_384  # deeper trees than sklearn's 256-row default
+FOREST_ROWS = 262_144  # rows per pass of the forest scoring: the `(rows, features)` matrix is ~30 MB, never the whole stream
 IF_MIN_ROLE_ROWS = 64  # a role with fewer train rows uses the global tail reference
 IF_TAIL_START = 2.0  # below `-log10(q) = 2.0` (the 1% most isolating) a sample starts losing trust
 IF_TAIL_DEPTH = 2.5  # ... down to the `IF_Q_FLOOR` quantile, where the tail depth saturates
@@ -217,6 +218,24 @@ class ContextTrustModel(BaseTrustModel):
             depths[row] = (steps + 1 + self._c(self._leaf_samples[node]) - 1.0).sum()
         return -(2.0 ** (-depths / (self._n_trees * self._c([self._max_samples])[0])))
 
+    def forest_scores_in_passes(self, c: Mapping[str, np.ndarray], *, rows: int = FOREST_ROWS) -> np.ndarray:
+        """`forest_scores(_matrix(c))` in passes of `rows` rows.
+
+        Identical values: a sample's path through a tree and the per-tree accumulation of its depth
+        depend on nothing but the sample itself, so the passes only bound the feature matrix. A
+        frame is scored by sklearn above 4,096 rows and by the per-request walk below, so the last
+        pass is never allowed to be a short remainder: every pass takes the path the whole frame takes.
+        """
+        n = len(c["subject_role_tier"])
+        rows = max(int(rows), 4097)  # never a pass small enough to take the other scoring path
+        bounds = [*range(0, n, rows), n]
+        if len(bounds) > 2 and n - bounds[-2] <= 4096:
+            del bounds[-2]  # merge the remainder into the pass before it
+        out = np.empty(n, dtype=np.float64)
+        for start, stop in zip(bounds, bounds[1:]):
+            out[start:stop] = self.forest_scores(self._matrix({col: c[col][start:stop] for col in CONTEXT_COLUMNS}))
+        return out
+
     def score_columns(self, c: Mapping[str, np.ndarray]) -> FrameScores:
         role, host_class, sup_host = c["subject_role_tier"], c["host_class"], c["is_sup_host"]
         hour, weekend, subject = c["hour_of_day"], c["is_weekend"].astype(int), c["subject_id"]
@@ -267,7 +286,7 @@ class ContextTrustModel(BaseTrustModel):
 
         # Continuous tail: the sample's left quantile under its role's training ECDF, so a sample
         # as isolating as the top 0.1% loses about as much trust as the old two-step penalty did.
-        forest_scores = self.forest_scores(self._matrix(c))
+        forest_scores = self.forest_scores_in_passes(c)
         quantile = self._tail_quantile(forest_scores, role)
         tail_depth = np.clip(-np.log10(quantile) - self.tail_start, 0.0, IF_TAIL_DEPTH)
         if_trust = np.exp(-self.tail_slope * tail_depth)
@@ -275,7 +294,7 @@ class ContextTrustModel(BaseTrustModel):
         trust = (1.0 - TIME_PENALTY * time_risk) * (1.0 - host_risk) * if_trust
         confidence = np.where(host_class == 0, UNKNOWN_HOST_CONFIDENCE, 0.9)
         scores = FrameScores(
-            trust=trust, confidence=confidence, hard_gate=np.zeros(len(role), dtype=bool), reasons=[[] for _ in range(len(role))],
+            trust=trust, confidence=confidence, hard_gate=np.zeros(len(role), dtype=bool),
             extras={"hour_surprise_ratio": surprise, "isolation_score": forest_scores, "tail_quantile": quantile},
         )
         scores.add_reason(time_risk > 0, "m5_off_shift_hour_for_role")

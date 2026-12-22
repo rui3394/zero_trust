@@ -118,7 +118,7 @@ class PermissionMatchModel(BaseTrustModel):
         confidence = np.where(idle, np.minimum(confidence, NON_ASSET_IDLE_CONFIDENCE), confidence)
 
         scores = FrameScores(
-            trust=trust, confidence=confidence, hard_gate=np.zeros(len(role), dtype=bool), reasons=[[] for _ in range(len(role))],
+            trust=trust, confidence=confidence, hard_gate=np.zeros(len(role), dtype=bool),
             extras={"role_affinity": p_role, "one_hop_similarity": similarity},
         )
         scores.add_reason(~seen_action, "m4_no_train_baseline_for_action_class")

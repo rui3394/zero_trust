@@ -1,0 +1,138 @@
+# Local Windows CPU Configuration (300 CERT r6.2 users + Full SPEDIA) - r6.2 campaign-coverage split
+project:
+  name: "zt-engine-mvp-local-r62"
+  device: "cpu"
+  seed: 42
+
+raw_data:
+  cert_r52_dir: "datasets/cert_r6.2"
+  cert_dataset_tag: "6.2"  # answers / scenario folders `r6.2-<n>`; defaults to "5.2"
+  spedia_csv: "datasets/spedia/logs_SPEDIA.csv"
+
+processed_data:
+  cert_parquet: "data/processed_r62/cert_r62_mvp300.parquet"
+  cert_full_parquet: "data/processed_r62/cert_r62_canonical.parquet"
+  spedia_parquet: "data/processed_r62/spedia_canonical.parquet"
+  vocab_maps_json: "data/processed_r62/vocab_and_maps.json"
+  etl_audit_json: "data/processed_r62/etl_audit_report.json"
+
+mvp_sampling:
+  total_users: 300
+  include_all_insiders: true
+  benign_users: 295
+  preserve_supervisors: true
+
+split:
+  # r6.2 campaign-coverage split (shared by every method; fixed before any full-scale run): insiders
+  # S1 / S3 act from 2010-08-12 / 08-18, S4 in 2011-02..04, S2 in 2011-03, S5 on 2010-10-12 (`http`-only,
+  # outside the control plane), so the r5.2 calendar would leave only S2 / S4 in the test period.
+  # Val covers two months, like the r5.2 calendar (a six-week val left the 1 % quantile thresholds
+  # thin on the 300-user dev smoke), and holds zero answer-keyed events: `fusion.mode` is fixed to
+  # `noisy_or`, which needs benign rows only.
+  train: ["2010-01-01", "2010-05-31"]
+  val: ["2010-06-01", "2010-07-31"]
+  test: ["2010-08-01", "2011-05-31"]
+  unseen_user_ratio: 0.10
+
+models:
+  # `dedicated_owner_pc`: a non-admin user owning >= 60% of a PC's train logons makes it theirs.
+  dedicated_owner_threshold: 0.60
+  m3_behavior:
+    causal_only: true
+    allow_cheat_words: false
+    window_size: 50
+    hidden_dim: 32
+    epochs: 8
+    batch_size: 96
+    steps_per_epoch: 75
+    samples_per_epoch: 7200
+    lr: 0.001
+    # V2.0: Z-space empirical-Bayes shrinkage toward the subject's own 5%-trimmed reference.
+    # Fitted on the train partition only; unseen users (n_u = 0) keep the pure role reference.
+    bayesian_shrinkage:
+      enabled: true
+      kappa: 250.0
+      alpha_dev: 0.50
+      alpha_nll: 0.35
+      trim_q: 0.95
+      dev_std_floor: 0.55
+      nll_std_floor: 0.60
+      min_user_events: 50
+  m5_context:
+    # V2.0: 16,384 rows per isolation tree (deeper than sklearn's 256 default), per-role
+    # continuous tail mapping, and personal shift tables shrunk toward the role table.
+    max_samples: 16384
+    user_shift_prior: 300.0
+    # Continuous tail: trust = exp(-tail_slope * clip(-log10(role quantile) - tail_start, 0, 2.5)).
+    # The 1% most isolating events start losing trust (hot-calibrated; a 3% start cost M5 a tenth of its PR-AUC).
+    tail_start: 2.0
+    tail_slope: 0.40
+  m6_joint:
+    # V2.0 second-order joint channel: a role-bucket forest of 128 axis-aligned trees over the causal
+    # context block and M3's causal state. `use_random_proj: true` swaps 32 of them for oblique trees
+    # on frozen random projections (paper ablation only: no gain on three seeds, slower per request).
+    enabled: true
+    use_random_proj: false
+    n_raw_trees: 96
+    n_proj_groups: 4
+    trees_per_proj: 8
+    max_samples: 16384
+    weight: 0.55
+    corroboration_p: 0.20
+
+context:
+  # `full_train`: fit host ownership on the train-period rows of the full CERT stream
+  # (Jan-Jun 2010, ITAdmin and held-out users excluded) so hosts outside the 300-user
+  # subset still have an owner. `subset_train`: use the evaluated subset only.
+  owner_fit_scope: "full_train"
+
+fusion:
+  # Default `noisy_or` = confidence-weighted geometric survival over benign val CDFs
+  # (strictly unsupervised: zero val attack labels used; prevents idle-model dilution).
+  mode: "noisy_or"
+  tail_mass: 0.01
+  salience_beta: 0.5
+
+session_risk:
+  # U2 (BTCE-inspired): strictly causal alarm-gated log-hazard session risk accumulator.
+  enabled: true
+  half_life_sec: 900.0
+  carry_weight: 0.20
+  reset_gap_sec: 14400.0
+  mild_fpr: 0.003
+  # V2.0: a logoff that ends a risky off-hours / supervisor-host session keeps residual hazard.
+  logoff_residual_carry: true
+
+training:
+  # false = fully unsupervised default (no 2010 attack labels read by any fitter)
+  # true  = Clean-Baseline comparison (answer-keyed 2010 malicious events purged)
+  purge_train_malicious: false
+
+evaluation:
+  # Set false (or pass --skip-ablation-b) for faster local iteration (< 8 min).
+  run_ablation_b: true
+
+policy:
+  # SA-ZT consequence guard (asset-name agnostic): a read-only access on the subject's own
+  # terminal with no export channel is answered with step-up auth, not a session kill.
+  own_host_readonly_step_up: true
+  # V2.0: that exemption is withdrawn for a roster-less account off hours with removable media attached.
+  inactive_offhours_usb_no_step_up: true
+
+hard_gates:
+  # A gate is kept only if its benign rate on the val split stays under this budget.
+  max_benign_val_rate: 0.0005
+
+calibration:
+  # Policy thresholds are chosen on the val split (seen users) only.
+  target_val_fpr: 0.01
+  step_up_fpr: 0.05
+  mask_fpr: 0.10
+
+zero_shot:
+  # Reported next to the CERT-threshold transfer: top-X share of the *unlabeled* target stream.
+  target_alert_budgets: [0.01, 0.05]
+
+outputs:
+  dir: "outputs/mvp_local_r62"
+  checkpoints_dir: "checkpoints/mvp_local_r62"

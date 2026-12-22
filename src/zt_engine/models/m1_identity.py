@@ -61,7 +61,7 @@ class IdentityTrustModel(BaseTrustModel):
         confidence = np.where(anomaly, ALERT_CONFIDENCE, base_conf)
 
         scores = FrameScores(
-            trust=trust, confidence=confidence, hard_gate=inactive & (streak >= DEPARTED_STREAK_GATE), reasons=[[] for _ in range(n)]
+            trust=trust, confidence=confidence, hard_gate=inactive & (streak >= DEPARTED_STREAK_GATE)
         )
         scores.add_reason(scores.hard_gate, "m1_hard_gate_departed_account_still_active")
         scores.add_reason(inactive & (streak < DEPARTED_STREAK_GATE), "m1_identity_absent_from_current_ldap_roster")

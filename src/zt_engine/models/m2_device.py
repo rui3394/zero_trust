@@ -7,7 +7,7 @@ from typing import Any, Mapping
 import numpy as np
 import pandas as pd
 
-from zt_engine.models.base import BaseTrustModel, FrameScores, normal_event_mask
+from zt_engine.models.base import BaseTrustModel, FrameScores, LazyReasons, normal_event_mask
 
 TELEMETRY_CONFIDENCE = 0.90  # active device anomaly / Wazuh alert evidence
 ROUTINE_USB_CONFIDENCE = 0.45  # routine daytime USB on own terminal
@@ -168,7 +168,7 @@ class DeviceTrustModel(BaseTrustModel):
     def score_columns(self, c: Mapping[str, np.ndarray]) -> FrameScores:
         n = len(c["subject_id"])
         alert = c["device_alert_level"]
-        reasons: list[list[str]] = [[] for _ in range(n)]
+        reasons = LazyReasons(n)
 
         trust = np.full(n, TRUST_ROUTINE)
         wazuh = alert > 0  # SPEDIA: the normalized Wazuh level is the device signal

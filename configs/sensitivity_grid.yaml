@@ -1,0 +1,20 @@
+# Hyper-parameter sensitivity grid (one factor at a time; every value replaces the knob's value in
+# the base config, everything else stays as it is, so the base run itself is the reference row).
+#
+#   python scripts/run_sensitivity_cert.py plan --config configs/colab_t4_full_r62.yaml --root outputs/sens_r62_v20
+#
+# eval_time: consumed only after the channels are fitted -> every point is re-calibrated on the
+#            validation split from the saved checkpoint (no refit; the stream is scored once).
+# fit_time:  training knobs -> one full isolated fit per point (as expensive as one seed run each).
+
+eval_time:
+  session_risk.half_life_sec: [300, 1800, 3600]   # U2 hazard half-life (default 900 s)
+  session_risk.carry_weight: [0.1, 0.4]            # share of the session hazard carried into the next event (default 0.2)
+  session_risk.mild_fpr: [0.001, 0.01]             # share of benign validation events above the alarm gate (default 0.003)
+  fusion.tail_mass: [0.005, 0.02, 0.05]            # benign-val tail mass of the noisy-or survival law (default 0.01)
+
+fit_time:
+  models.m3_behavior.bayesian_shrinkage.kappa: [50, 1000]   # pseudo-count of the role reference against the user's own (default 250)
+  models.m5_context.tail_start: [1.5, 2.5]                  # -log10(role quantile) where the M5 tail begins (default 2.0)
+  models.m5_context.tail_slope: [0.2, 0.8]                  # steepness of the M5 tail (default 0.4)
+  models.m6_joint.n_raw_trees: [48, 192]                    # axis-aligned trees of the joint forest (default 96)

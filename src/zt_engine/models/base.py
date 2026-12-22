@@ -2,12 +2,57 @@
 
 from __future__ import annotations
 
+import operator
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from typing import Any, Mapping
+from typing import Any, Iterable, Mapping, Union
 
 import numpy as np
 import pandas as pd
+
+
+class LazyReasons:
+    """Per-row reason lists, allocated on first touch.
+
+    A full-stream frame has millions of rows and almost none carries a reason, while a list of `n`
+    empty lists costs 64 bytes a row per model (1.3 GB for the 2,000-user stream). Reads like
+    `list[list[str]]` for everything the engine does: `len`, integer / slice indexing, iteration,
+    appending to one row, and equality against a plain list. Rows never touched are never built.
+    """
+
+    __slots__ = ("_n", "_rows")
+
+    def __init__(self, n: int) -> None:
+        self._n, self._rows = int(n), {}
+
+    def __len__(self) -> int:
+        return self._n
+
+    def __getitem__(self, index):
+        if isinstance(index, slice):
+            return [self._rows.get(i, []) for i in range(*index.indices(self._n))]
+        index = operator.index(index)
+        if index < 0:
+            index += self._n
+        if not 0 <= index < self._n:
+            raise IndexError("row index out of range")
+        return self._rows.setdefault(index, [])
+
+    def __iter__(self):
+        return (self._rows.get(i, []) for i in range(self._n))
+
+    def __eq__(self, other):
+        if isinstance(other, LazyReasons):
+            return self._n == other._n and self._rows == other._rows
+        if isinstance(other, list) and len(other) == self._n:
+            return all(a == b for a, b in zip(self, other))
+        return NotImplemented
+
+    def __repr__(self) -> str:
+        return f"LazyReasons(rows={self._n}, with_reasons={len(self._rows)})"
+
+
+Reasons = Union[list, LazyReasons, None]
 
 
 @dataclass
@@ -35,7 +80,7 @@ class FrameScores:
     trust: np.ndarray
     confidence: np.ndarray
     hard_gate: np.ndarray
-    reasons: list[list[str]]
+    reasons: Reasons = None  # omitted or mis-sized: per-row lists built on demand (`LazyReasons`)
     extras: dict[str, np.ndarray] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -46,11 +91,70 @@ class FrameScores:
             self.hard_gate = np.zeros(n, dtype=bool)
         self.hard_gate = np.asarray(self.hard_gate, dtype=bool)
         if self.reasons is None or len(self.reasons) != n:
-            self.reasons = [[] for _ in range(n)]
+            self.reasons = LazyReasons(n)
 
     def add_reason(self, mask: np.ndarray, reason: str) -> None:
         for i in np.flatnonzero(np.asarray(mask)):
             self.reasons[i].append(reason)
+
+
+class RowMaskView:
+    """Read-only column view of a frame restricted to a boolean row mask.
+
+    `view[col]` is the column's selected rows - same values, dtype and labels as `frame.loc[rows, col]`
+    - so code written against frames (`df[col].to_numpy()`, `len(df)`, `col in df`, a boolean
+    `df[mask]`) runs unchanged while only the touched columns are ever copied: a few ten MB at a
+    time instead of the whole frame. `extra` overlays per-row arrays under a column name.
+    """
+
+    __slots__ = ("frame", "rows", "extra")
+
+    def __init__(self, frame: pd.DataFrame, rows: np.ndarray, extra: Mapping[str, Any] | None = None) -> None:
+        rows = np.asarray(rows, dtype=bool)
+        if rows.shape != (len(frame),):
+            raise ValueError(f"a row mask of shape {rows.shape} cannot select from {len(frame)} rows")
+        self.frame, self.rows, self.extra = frame, rows, dict(extra or {})
+
+    def __len__(self) -> int:
+        return int(self.rows.sum())
+
+    def __contains__(self, column: object) -> bool:
+        return column in self.extra or column in self.frame.columns
+
+    def __getitem__(self, key: Any) -> Any:
+        if isinstance(key, str):
+            if key in self.extra:
+                values = self.extra[key]
+                return values if isinstance(values, pd.Series) else pd.Series(np.asarray(values))
+            return self.frame[key][self.rows]
+        # A boolean mask is expressed over *this view's* rows; carry it back to frame positions.
+        keep = np.asarray(key, dtype=bool)
+        if keep.shape != (len(self),):
+            raise ValueError(f"a mask of {keep.size} rows cannot select from the {len(self)} rows of this view")
+        selected = np.flatnonzero(self.rows)[keep]
+        rows = np.zeros_like(self.rows)
+        rows[selected] = True
+        extra = {name: (values[keep] if isinstance(values, pd.Series) else np.asarray(values)[keep]) for name, values in self.extra.items()}
+        return RowMaskView(self.frame, rows, extra)
+
+    @property
+    def columns(self) -> list[str]:
+        return list(self.frame.columns) + [name for name in self.extra if name not in self.frame.columns]
+
+
+def insider_identity(df: pd.DataFrame) -> np.ndarray:
+    """Evaluation-only: the insider behind every row, as a string array.
+
+    A malicious or insider-window row names its insider (`eval_insider_id`: an impersonated event is
+    credited to the insider who borrowed the account, and the borrowed account is never itself an
+    insider); every other row names its own subject. Frames written before the attribution column
+    existed (every r5.2 artifact) fall back to the subject, which is what they encode anyway.
+    """
+    subject = df["subject_id"].astype(str).to_numpy()
+    if "eval_insider_id" not in df:
+        return subject
+    owner = df["eval_insider_id"].astype(str).to_numpy()
+    return np.where(owner == "", subject, owner)
 
 
 def labeled_benign_mask(df: pd.DataFrame) -> np.ndarray:

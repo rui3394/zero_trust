@@ -55,6 +55,7 @@ ALL_BASELINES: tuple[str, ...] = (
     "isfl_ae",
     "lan_unsup",
 )
+ENCODER_ROWS = 500_000  # rows of the IF / ISFL-AE tabular matrix built at a time
 
 BASELINE_DISPLAY_NAMES: dict[str, str] = {
     "isolation_forest": "IsolationForest (Classical)",
@@ -92,10 +93,18 @@ class CausalTabularEncoder:
         return self
 
     def transform(self, df: pd.DataFrame) -> np.ndarray:
+        """The standardized matrix, filled block by block: the result is the only full-size array
+        (the whole-frame version of these four expressions held four of them at 7.1M rows)."""
         assert self.mean is not None and self.std is not None
-        raw = self._raw_matrix(df)
-        x = (raw - self.mean) / self.std
-        return np.clip(np.nan_to_num(x, nan=0.0, posinf=10.0, neginf=-10.0), -10.0, 10.0).astype(np.float32)
+        out = np.empty((len(df), len(self.mean)), dtype=np.float32)
+        for start in range(0, len(df), ENCODER_ROWS):
+            block = self._raw_matrix(df.iloc[start : start + ENCODER_ROWS])
+            np.subtract(block, self.mean, out=block)
+            np.divide(block, self.std, out=block)
+            np.nan_to_num(block, copy=False, nan=0.0, posinf=10.0, neginf=-10.0)
+            np.clip(block, -10.0, 10.0, out=block)
+            out[start : start + len(block)] = block
+        return out
 
     def _raw_matrix(self, df: pd.DataFrame) -> np.ndarray:
         n = len(df)
@@ -132,7 +141,8 @@ class CausalTabularEncoder:
         role_arr = df["subject_role_tier"].astype(str).to_numpy()
         for role in self.roles:
             cols.append((role_arr == role).astype(np.float32))
-        return np.column_stack(cols).astype(np.float32)
+        matrix = np.column_stack(cols)
+        return matrix if matrix.dtype == np.float32 else matrix.astype(np.float32)
 
 
 # ---------------------------------------------------------------------------
@@ -350,6 +360,14 @@ class _BatchedPerUserDecoders(nn.Module):
         return torch.bmm(h.unsqueeze(1), w2).squeeze(1) + b2
 
 
+def _label_codes(values: pd.Series) -> tuple[np.ndarray, np.ndarray]:
+    """(code per row, labels) of a categorical or string column, without materializing a label per row."""
+    if isinstance(values.dtype, pd.CategoricalDtype):
+        return values.cat.codes.to_numpy(), np.asarray(values.cat.categories, dtype=object)
+    codes, labels = pd.factorize(values.astype(str))
+    return codes.astype(np.int64), labels.astype(object)
+
+
 def run_isfl_ae(
     prepared: PreparedData,
     x_all: np.ndarray,
@@ -362,7 +380,7 @@ def run_isfl_ae(
 ) -> tuple[np.ndarray, float, float]:
     """Faithful 2-stage ISFL-AE (TIFS 2026): Stage-1 shared 128-64-32 AE + Stage-2 per-user decoders.
 
-    Unseen cold-start users lack a dedicated Stage-2 decoder (as noted in ISFL-AE Sec. V) and fall
+    Unseen cold-start users lack a dedicated Stage-2 decoder (as noted in ISFL-AE Sec V) and fall
     back to the Stage-1 shared decoder.
     """
     torch.manual_seed(seed)
@@ -370,10 +388,14 @@ def run_isfl_ae(
     device = resolve_device(device_name)
     ctx = prepared.ctx
     train_idx = prepared.splits.train.index.to_numpy()
-    subjects_all = ctx["subject_id"].astype(str).to_numpy()
-    train_users = sorted(set(subjects_all[train_idx]))
+    subject_code, subject_label = _label_codes(ctx["subject_id"])
+    train_users = sorted(str(subject_label[c]) for c in np.unique(subject_code[train_idx]) if c >= 0)
     user_to_id = {u: i for i, u in enumerate(train_users)}
-    uid_all = np.array([user_to_id.get(u, -1) for u in subjects_all], dtype=np.int64)
+    lookup = np.full(len(subject_label), -1, dtype=np.int64)
+    for code, label in enumerate(subject_label):
+        if str(label) in user_to_id:
+            lookup[code] = user_to_id[str(label)]
+    uid_all = np.where(subject_code >= 0, lookup[np.clip(subject_code, 0, None)], -1)
     uid_train = uid_all[train_idx]
     x_train = x_all[train_idx]
 
@@ -481,7 +503,9 @@ def run_isfl_ae(
 # Sequence helpers shared by DeepLog (CCS'17) & LAN-Unsup (TIFS'24)
 # ---------------------------------------------------------------------------
 def _encode_sequence_frame(df: pd.DataFrame, spec: FeatureSpec) -> dict[str, np.ndarray]:
-    feats = encode_m3(df.reset_index(drop=True), spec)
+    # `encode_m3` reads every column positionally, so the frame index is irrelevant: resetting it
+    # would copy the whole frame (several GB for the r6.2 stream) for nothing.
+    feats = encode_m3(df, spec)
     feats["target_host"] = np.clip(df["host_class"].fillna(0).to_numpy(dtype=np.int64), 0, 4)
     feats["target_sens"] = np.clip(df["asset_sensitivity"].fillna(3).to_numpy(dtype=np.int64), 1, 3) - 1
     feats["target_binary"] = np.stack(
@@ -648,7 +672,7 @@ def _train_and_score_sequence_baseline(
     torch.manual_seed(seed)
     np.random.seed(seed)
     device = resolve_device(device_name)
-    train_df = prepared.splits.train.reset_index(drop=True)
+    train_df = prepared.splits.train  # used positionally only (see `_encode_sequence_frame`)
     spec = fit_feature_spec(train_df)
     tr_feats = _encode_sequence_frame(train_df, spec)
     tr_groups = [tr_feats["order"][a:b] for a, b in zip(tr_feats["starts"], tr_feats["starts"][1:])]
@@ -824,7 +848,10 @@ def evaluate_baseline_risk(
 
     from zt_engine.engine.mock_pep import DecisionAction
 
-    scored_for_scenario = test_df[["eval_scenario_id", "eval_is_malicious_event", "subject_id", "timestamp"]].copy()
+    keys = ["eval_scenario_id", "eval_is_malicious_event", "subject_id", "timestamp"]
+    if "eval_insider_id" in test_df.columns:  # r6.2 S3: events recorded under a borrowed account
+        keys.append("eval_insider_id")
+    scored_for_scenario = test_df[keys].copy()
     scored_for_scenario["decision"] = pd.Series(
         [DecisionAction.BLOCK if b else DecisionAction.ALLOW for b in blocked_test],
         index=scored_for_scenario.index,
@@ -932,11 +959,16 @@ def render_baseline_comparison_md(
             f"{op_str} | {it_fb} | {lat} |"
         )
 
+    # Every method is scored on the same test split, so they share the scenario set; the T01 row
+    # carries it (r5.2: S1-S4; a scenario without control-plane events, r6.2 S5, is absent).
+    reference = (results.get("t01_full") or next((r for r in results.values() if r.get("per_scenario")), {})).get("per_scenario") or {}
+    scenario_ids = sorted(int(k.split("_")[1]) for k in reference) or [1, 2, 3, 4]
     lines += [
         "",
         "## 2. Seen vs Cold-Start Unseen Users & BTCE Pre-Exfiltration Capture",
         "",
-        "| Method | Seen AUC / R@1% | Unseen (Cold-Start) AUC / R@1% / FPR | Pre-Exfil Insiders | Median Lead (h) | S1 / S2 / S3 / S4 Event Recall |",
+        "| Method | Seen AUC / R@1% | Unseen (Cold-Start) AUC / R@1% / FPR | Pre-Exfil Insiders | Median Lead (h) | "
+        f"{' / '.join(f'S{s}' for s in scenario_ids)} Event Recall |",
         "| --- | --- | --- | --- | --- | --- |",
     ]
     for k in order:
@@ -950,7 +982,7 @@ def render_baseline_comparison_md(
         lt_str = f"{lt.get('insiders_detected', 0)}/{lt.get('insiders_in_test', 0)} ({_pct(lt.get('pre_exfil_rate'))})" if lt else "—"
         lead_h = f"{lt['median_lead_time_before_end_hours']:.1f}" if lt and lt.get("median_lead_time_before_end_hours") is not None else "—"
         ps = r.get("per_scenario") or {}
-        sc_str = " / ".join(_pct(ps.get(f"scenario_{i}", {}).get("event_recall")) for i in (1, 2, 3, 4)) if ps else "—"
+        sc_str = " / ".join(_pct(ps.get(f"scenario_{i}", {}).get("event_recall")) for i in scenario_ids) if ps else "—"
         lines.append(
             f"| {r['display_name']} | {_f4(sn.get('roc_auc'))} / {_pct(sn.get('recall_at_fpr_0.01'))} | "
             f"{_f4(un.get('roc_auc'))} / {_pct(un.get('recall_at_fpr_0.01'))} / {_pct(un_op.get('fpr'))} | "

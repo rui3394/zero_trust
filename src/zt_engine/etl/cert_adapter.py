@@ -13,7 +13,6 @@ from zt_engine.schema import ActionCanonical, AssetSensitivity, RoleTier
 
 CERT_DATE_FORMAT = "%m/%d/%Y %H:%M:%S"
 CERT_DATASET_TAG = "5.2"
-CERT_SCENARIOS = (1, 2, 3, 4, 5)  # r5.2 ships 1-4; r6.2 adds scenario 5. Absent folders are skipped.
 
 # Column whitelist per source table. `file.csv` never reads its `content` text column.
 SOURCE_COLUMNS: dict[str, list[str]] = {
@@ -31,16 +30,36 @@ _SUP_ROLES = {
 _FIELD_OPS_ROLES = {"Technician", "FieldServiceEngineer"}
 _ENGINEER_SUBSTRINGS = ("Engineer", "Scientist", "Programmer", "Developer", "Mathematician", "Physicist", "Statistician")
 
-# Functional unit -> asset sensitivity (c1 highest). R&D core docs and decoys are c1, Manufacturing c2.
+# Functional unit -> asset sensitivity (c1 highest): one rule for both releases. R&D documents and
+# decoys are c1, Manufacturing c2, every other unit c3. r5.2 names its units coarsely
+# (`2 - ResearchAndEngineering`, `3 - Manufacturing`); r6.2 splits them by market
+# (`3 - ResearchAndEngineering_Government_Domestic`, `5 - Manufacturing_Commercial`, ...), so the
+# r5.2 table alone would leave every r6.2 asset at c3 and switch the cross-department rules off.
 DOMAIN_SENSITIVITY: dict[str, int] = {
     "2 - ResearchAndEngineering": AssetSensitivity.C1_HIGH,
     "3 - Manufacturing": AssetSensitivity.C2_MEDIUM,
+    "2 - ResearchAndEngineering_Commercial": AssetSensitivity.C1_HIGH,
+    "3 - ResearchAndEngineering_Government_Domestic": AssetSensitivity.C1_HIGH,
+    "4 - ResearchAndEngineering_Government_Foreign": AssetSensitivity.C1_HIGH,
+    "5 - Manufacturing_Commercial": AssetSensitivity.C2_MEDIUM,
+    "6 - Manufacturing_Government": AssetSensitivity.C2_MEDIUM,
 }
 UNKNOWN_DOMAIN = "Unknown"
 REMOVABLE_DRIVE = "r:\\"
 
 ASSET_HOST_ACCESS = "host_access"
 ASSET_REMOVABLE_MOUNT = "removable_mount"
+
+# Raw `activity` -> canonical action per source table. r6.2 adds `File Copy` and `File Delete`: both
+# change the file system (a copy writes its destination, so an executable copied to a removable drive
+# is still an executable write), which keeps the sealed 8-class taxonomy. An activity that is not
+# listed here is an error, never a silently "unknown" action.
+FILE_ACTIONS: dict[str, str] = {
+    "File Open": ActionCanonical.FILE_READ.value,
+    "File Write": ActionCanonical.FILE_WRITE.value,
+    "File Copy": ActionCanonical.FILE_WRITE.value,
+    "File Delete": ActionCanonical.FILE_WRITE.value,
+}
 
 
 def map_role_tier(role: str) -> str:
@@ -58,27 +77,77 @@ def map_role_tier(role: str) -> str:
     return RoleTier.OTHER.value
 
 
-def load_cert_answers(answers_dir: str | Path, *, dataset_tag: str = CERT_DATASET_TAG) -> tuple[pd.DataFrame, set[str]]:
-    """Load `insiders.csv` (one `dataset` tag; 99 users for 5.2) and the exact malicious `event_id` set.
+def _answer_path(answers_dir: Path, dataset_tag: str, scenario: int, details: str) -> Path:
+    """The answer file an insider row names in `details`, in either public layout.
 
-    Every scenario folder `r<dataset_tag>-<n>` that exists under `answers_dir` is scanned, so r5.2
-    (scenarios 1-4) and r6.2 (1-5) both load without further code changes.
+    r6.2 ships one flat file per scenario (`r6.2-1.csv`); r5.2 ships a folder per scenario with one
+    file per insider (`r5.2-2/r5.2-2-BYO1846.csv`). Rows are `source,{id},date,user,...` in both.
+    """
+    flat = answers_dir / details
+    if flat.is_file():
+        return flat
+    nested = answers_dir / f"r{dataset_tag}-{scenario}" / details
+    if nested.is_file():
+        return nested
+    raise FileNotFoundError(f"answer file {details!r} of dataset {dataset_tag} is neither at {flat} nor at {nested}")
+
+
+def load_cert_answers(
+    answers_dir: str | Path, *, dataset_tag: str = CERT_DATASET_TAG
+) -> tuple[pd.DataFrame, dict[str, tuple[str, ...]]]:
+    """Load `insiders.csv` (one `dataset` tag; 99 users for 5.2, 5 for 6.2) and the answer-keyed events.
+
+    Returns the insider table and, per answer-keyed event id, the insiders whose answer file lists it
+    (a tuple of one; two r5.2 events appear under two insiders). The file of an insider is the one
+    its own row names in `details`: r5.2 scenarios 1-4 are shared by dozens of insiders, so a
+    scenario number identifies no one, and `_attach_answers` credits every keyed event to the
+    insider who performed it, never to a borrowed account (r6.2 S3 impersonates `HIS1706`).
+
+    Defects of the published files are repaired or refused explicitly rather than mislabelling:
+    * `insiders.csv` holds a malformed start for r6.2 `CDE1846` (`/21/2011 11:43:39`). An unparsable
+      window bound falls back to that insider's first / last answer-keyed event time.
+    * A tag whose answer files are missing yields no keyed event, which would silently evaluate with
+      zero positives; that is an error.
     """
     answers_dir = Path(answers_dir)
     insiders = pd.read_csv(answers_dir / "insiders.csv", dtype={"dataset": str})
     insiders = insiders.loc[insiders["dataset"] == dataset_tag].copy()
-    insiders["start"] = pd.to_datetime(insiders["start"], format=CERT_DATE_FORMAT)
-    insiders["end"] = pd.to_datetime(insiders["end"], format=CERT_DATE_FORMAT)
+    if insiders.empty:
+        raise ValueError(f"{answers_dir / 'insiders.csv'} has no rows for dataset '{dataset_tag}'")
+    if insiders["user"].duplicated().any():  # one window and one answer file per insider
+        dup = sorted(set(insiders.loc[insiders["user"].duplicated(), "user"]))
+        raise ValueError(f"dataset '{dataset_tag}' lists {dup} more than once in insiders.csv")
+    insiders["start"] = pd.to_datetime(insiders["start"], format=CERT_DATE_FORMAT, errors="coerce")
+    insiders["end"] = pd.to_datetime(insiders["end"], format=CERT_DATE_FORMAT, errors="coerce")
     insiders["scenario"] = insiders["scenario"].astype(int)
     insiders = insiders[["user", "scenario", "start", "end", "details"]].reset_index(drop=True)
 
-    malicious_ids: set[str] = set()
-    for scenario in CERT_SCENARIOS:
-        # Per-scenario detail CSVs are headerless; column 1 is the exact `{XXXX-...}` event id.
-        for path in sorted((answers_dir / f"r{dataset_tag}-{scenario}").glob("*.csv")):
-            events = pd.read_csv(path, header=None, usecols=[0, 1], dtype=str)
-            malicious_ids.update(events[1].str.strip("{} "))
-    return insiders, malicious_ids
+    listed: dict[str, list[str]] = {}
+    first_event, last_event = {}, {}
+    for row in insiders.itertuples():
+        # Per-scenario detail CSVs are headerless; column 1 is the exact `{XXXX-...}` event id,
+        # column 2 its time. Only the three leading columns are read (rows have variable width).
+        events = pd.read_csv(
+            _answer_path(answers_dir, dataset_tag, row.scenario, row.details), header=None, usecols=[0, 1, 2], dtype=str
+        )
+        events = events.loc[events[1].notna()]
+        for event_id in events[1].str.strip("{} ").unique():
+            listed.setdefault(event_id, []).append(row.user)
+        when = pd.to_datetime(events[2], format=CERT_DATE_FORMAT, errors="coerce").dropna()
+        if len(when):
+            first_event[row.user] = min(first_event.get(row.user, when.min()), when.min())
+            last_event[row.user] = max(last_event.get(row.user, when.max()), when.max())
+    if not listed:
+        raise ValueError(f"no answer-keyed events for dataset '{dataset_tag}': every file named in {answers_dir / 'insiders.csv'} is empty")
+    repaired = insiders["start"].isna() | insiders["end"].isna()
+    for column, fallback in (("start", first_event), ("end", last_event)):
+        missing = insiders[column].isna()
+        insiders.loc[missing, column] = insiders.loc[missing, "user"].map(fallback)
+    if insiders[["start", "end"]].isna().to_numpy().any():
+        bad = insiders.loc[insiders["start"].isna() | insiders["end"].isna(), "user"].tolist()
+        raise ValueError(f"insider window bounds cannot be resolved for {bad}")
+    insiders.attrs["repaired_window_rows"] = int(repaired.sum())
+    return insiders, {event_id: tuple(sorted(set(users))) for event_id, users in listed.items()}
 
 
 def load_point_in_time_ldap(ldap_dir: str | Path) -> pd.DataFrame:
@@ -151,8 +220,13 @@ def select_stratified_mvp_users(
     total_users: int = 300,
     seed: int = 42,
     preserve_supervisors: bool = True,
+    must_include: Iterable[str] = (),
 ) -> set[str]:
-    """Select all 99 malicious insiders plus stratified benign users across industrial domains.
+    """Select all malicious insiders plus stratified benign users across industrial domains.
+
+    `must_include` adds accounts that must be in the subset although they are not insiders (the
+    borrowed accounts holding answer-keyed events of an impersonation scenario); like insiders they
+    are always taken and never drawn from the benign pool.
 
     Benign supervisors of selected users are pulled in first so the `sup_pc` topology stays
     complete; the remaining slots are apportioned across strata in proportion to the benign
@@ -164,7 +238,7 @@ def select_stratified_mvp_users(
         .drop_duplicates("user_id", keep="last")
         .set_index("user_id")[["role", "functional_unit", "department", "supervisor_id"]]
     )
-    insiders = set(insiders_df["user"])
+    insiders = set(insiders_df["user"]) | set(must_include)
     benign_pool = sorted(set(latest.index) - insiders)
     strata = {
         u: _sampling_stratum(*(latest.at[u, c] for c in ("role", "functional_unit", "department")))
@@ -204,16 +278,36 @@ def select_stratified_mvp_users(
     return selected
 
 
-def _attach_answers(events: pd.DataFrame, insiders: pd.DataFrame, malicious_ids: set[str]) -> pd.DataFrame:
+def _attach_answers(
+    events: pd.DataFrame, insiders: pd.DataFrame, answer_owners: dict[str, tuple[str, ...]]
+) -> pd.DataFrame:
     labels = insiders.rename(columns={"user": "subject_id"})[["subject_id", "scenario", "start", "end"]]
     out = events.merge(labels, on="subject_id", how="left")
     ts = out["timestamp"]
     in_window = out["scenario"].notna() & (ts >= out["start"]) & (ts <= out["end"])
-    malicious = out["event_id"].isin(malicious_ids)
-    out["eval_is_malicious_event"] = malicious.to_numpy()
+    listed = out["event_id"].map(answer_owners)  # the insiders whose answer file lists the event; NaN: none
+    malicious = listed.notna().to_numpy()
+    rows = np.flatnonzero(malicious)
+    subject = out["subject_id"].astype(str).to_numpy()
+    # Who performed a keyed event: its own account whenever that account is among the insiders
+    # listing it (two r5.2 events are listed under two), otherwise the insider whose file lists it:
+    # an impersonation scenario records events under a borrowed account that is no insider.
+    identity = pd.Series(np.nan, index=out.index, dtype=object)
+    identity.iloc[rows] = [subject[i] if subject[i] in listed.iat[i] else listed.iat[i][0] for i in rows]
+    scenario_of = dict(zip(insiders["user"], insiders["scenario"]))
+    # A keyed event carries its performer's scenario: an impersonated row has no scenario of its own.
+    scenario_id = np.where(
+        malicious, identity.map(scenario_of).fillna(0).to_numpy(), np.where(in_window, out["scenario"].fillna(0).to_numpy(), 0.0)
+    )
+    out["eval_is_malicious_event"] = malicious
     out["eval_is_insider_window"] = in_window.to_numpy()
-    out["eval_scenario_id"] = np.where(malicious | in_window, out["scenario"], 0).astype("int8")
+    out["eval_scenario_id"] = scenario_id.astype("int8")
     out["eval_is_itadmin"] = (out["subject_role_tier"] == RoleTier.IT_ADMIN.value).to_numpy()
+    # Eval-only attribution: the insider behind a malicious event or an insider-window event (the
+    # borrowed account of an impersonation scenario is never itself an insider), "" otherwise.
+    out["eval_insider_id"] = np.where(
+        malicious, identity.fillna(""), np.where(in_window, out["subject_id"].astype(str), "")
+    )
     return out.drop(columns=["scenario", "start", "end"])
 
 
@@ -269,11 +363,12 @@ def iter_cert_canonical_chunks(
                 out["exfil_channel_flag"] = False
                 out["usb_mounted"] = activity.eq("Connect").to_numpy()
             else:
-                out["action_canonical"] = activity.map(
-                    {"File Open": ActionCanonical.FILE_READ.value, "File Write": ActionCanonical.FILE_WRITE.value}
-                )
+                out["action_canonical"] = activity.map(FILE_ACTIONS)
                 out["exfil_channel_flag"] = raw["to_removable_media"].astype(bool).to_numpy()
                 out["eval_is_decoy_hit"] = raw["filename"].isin(decoys).to_numpy()
+            if out["action_canonical"].isna().any():
+                unknown = sorted(set(activity[out["action_canonical"].isna().to_numpy()]))
+                raise ValueError(f"{source}.csv: activity values without a canonical action: {unknown}")
             if "usb_mounted" not in out:
                 out["usb_mounted"] = False
             if "eval_is_decoy_hit" not in out:

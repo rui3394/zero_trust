@@ -38,6 +38,7 @@ from zt_engine.eval.baselines import (  # noqa: E402
     run_lan_unsup,
 )
 from zt_engine.eval.metrics import peak_memory_mb, to_jsonable  # noqa: E402
+from zt_engine.eval.statistics import test_score_frame, write_test_scores  # noqa: E402
 from zt_engine.pipeline import load_config, load_topology_source, prepare_cert  # noqa: E402
 
 
@@ -194,6 +195,10 @@ def main() -> None:
             name, risk, prepared, fit_seconds=fit_s, score_seconds=score_s, target_val_fpr=target_val_fpr
         )
         results[name] = entry
+        # Per-event test scores of this baseline next to T01's: the input of the paired bootstrap / DeLong tables.
+        write_test_scores(
+            out_dir / f"test_scores_{name}.parquet", test_score_frame(test_df, {"score": risk[test_df.index.to_numpy()]})
+        )
         t = entry["test"]
         op = t["blocked_at_operating_point"]
         un = entry["test_unseen_users_cold_start"]

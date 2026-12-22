@@ -9,6 +9,9 @@ import numpy as np
 import pandas as pd
 from sklearn.metrics import average_precision_score, roc_auc_score, roc_curve
 
+from zt_engine.models.base import RowMaskView, insider_identity
+from zt_engine.schema import CERT_SCENARIOS
+
 DEFAULT_FPR_TARGETS: tuple[float, ...] = (0.001, 0.005, 0.01, 0.05)
 
 
@@ -77,7 +80,7 @@ def compute_industrial_false_block_rates(df_test: Any, predicted_block_mask: np.
     "Benign" excludes answer-keyed malicious events and insider windows. A block is any decision
     that denies the request (`BLOCK` / `REVOKE`); `MASK` and `STEP_UP_AUTH` are not blocks.
     """
-    df = pd.DataFrame(df_test)
+    df = df_test if isinstance(df_test, RowMaskView) else pd.DataFrame(df_test)  # a column view is no frame
     blocked = np.asarray(predicted_block_mask, dtype=bool)
     benign = np.ones(len(df), dtype=bool)
     for col in ("eval_is_malicious_event", "eval_is_insider_window"):
@@ -101,8 +104,12 @@ def compute_industrial_false_block_rates(df_test: Any, predicted_block_mask: np.
     }
 
 
-def peak_memory_mb() -> float:
-    """Peak working-set size of this process in MB (Windows via PSAPI, POSIX via ru_maxrss)."""
+def process_memory_mb() -> tuple[float, float]:
+    """(resident, peak) working-set size of this process in MB.
+
+    Windows via PSAPI; Linux resident size from `/proc/self/statm` and the peak from `ru_maxrss`;
+    other POSIX systems report the peak only, which is then returned for both.
+    """
     if sys.platform == "win32":  # pragma: no cover - platform specific
         import ctypes
         import ctypes.wintypes
@@ -121,10 +128,22 @@ def peak_memory_mb() -> float:
         ok = psapi.GetProcessMemoryInfo(kernel32.GetCurrentProcess(), ctypes.byref(counters), counters.cb)
         if not ok or not counters.PeakWorkingSetSize:
             raise RuntimeError("GetProcessMemoryInfo failed; peak memory is unknown")
-        return counters.PeakWorkingSetSize / (1024 * 1024)
+        return counters.WorkingSetSize / (1024 * 1024), counters.PeakWorkingSetSize / (1024 * 1024)
+    import os
     import resource
 
-    return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024
+    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024
+    try:
+        with open("/proc/self/statm", "rb") as handle:
+            resident_pages = int(handle.read().split()[1])
+        return resident_pages * os.sysconf("SC_PAGE_SIZE") / (1024 * 1024), peak
+    except (OSError, ValueError, IndexError):
+        return peak, peak
+
+
+def peak_memory_mb() -> float:
+    """Peak working-set size of this process in MB (Windows via PSAPI, POSIX via ru_maxrss)."""
+    return process_memory_mb()[1]
 
 
 def compute_pre_exfil_lead_time(df_test: pd.DataFrame, predicted_block_mask: np.ndarray) -> dict[str, Any]:
@@ -137,12 +156,16 @@ def compute_pre_exfil_lead_time(df_test: pd.DataFrame, predicted_block_mask: np.
     * `t_end`: last malicious event timestamp
     * `t_first_block`: first `BLOCK` decision on any event inside the insider's malicious/window
       timeline (strictly >= `t_start` and <= `t_end`)
+
+    The insider of an event is `insider_identity` (the answer-key owner), and the scenarios reported
+    are the ones with answer-keyed events in `df_test` (r5.2: 1-4; r6.2 scenario 5 is `http`-only and
+    never reaches the control plane).
     """
     blocked = np.asarray(predicted_block_mask, dtype=bool)
     mal = df_test["eval_is_malicious_event"].to_numpy(dtype=bool)
     win = df_test["eval_is_insider_window"].to_numpy(dtype=bool) if "eval_is_insider_window" in df_test else mal
     scen_arr = df_test["eval_scenario_id"].to_numpy(dtype=int)
-    users = df_test["subject_id"].astype(str).to_numpy()
+    users = insider_identity(df_test)
     ts_sec = df_test["timestamp"].to_numpy(dtype="datetime64[ns]").astype(np.int64) * 1e-9
     exfil = (
         df_test["exfil_channel_flag"].fillna(False).to_numpy(dtype=bool)
@@ -191,9 +214,10 @@ def compute_pre_exfil_lead_time(df_test: pd.DataFrame, predicted_block_mask: np.
             "median_mttd_minutes": float(np.median(mttd_minutes)) if mttd_minutes else None,
         }
 
+    scenarios = tuple(s for s in CERT_SCENARIOS if (mal & (scen_arr == s)).any())
     return {
-        "overall": summarize((1, 2, 3, 4)),
-        "by_scenario": {f"scenario_{s}": summarize((s,)) for s in (1, 2, 3, 4)},
+        "overall": summarize(scenarios),
+        "by_scenario": {f"scenario_{s}": summarize((s,)) for s in scenarios},
     }
 
 

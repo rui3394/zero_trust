@@ -6,6 +6,7 @@ import gc
 import json
 import os
 import time
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -31,6 +32,7 @@ from zt_engine.engine.fusion import (
     EXTENDED_MODEL_ORDER,
     MODEL_ORDER,
     TailRiskFusion,
+    _mean_fuse,
     fuse_frame_scores,
 )
 from zt_engine.engine.gates import (
@@ -52,9 +54,11 @@ from zt_engine.eval.metrics import (
     compute_pre_exfil_lead_time,
     operating_point_metrics,
     peak_memory_mb,
+    process_memory_mb,
     to_jsonable,
 )
-from zt_engine.models.base import FrameScores, labeled_benign_mask, normal_event_mask, set_purge_train_malicious
+from zt_engine.eval.statistics import test_score_frame, write_test_scores
+from zt_engine.models.base import FrameScores, RowMaskView, insider_identity, labeled_benign_mask, normal_event_mask, set_purge_train_malicious
 from zt_engine.models.m1_identity import IdentityTrustModel
 from zt_engine.models.m2_device import DeviceTrustModel
 from zt_engine.models.m3_behavior import M3TrainData, BehaviorTrustModel
@@ -74,6 +78,7 @@ from zt_engine.models.m6_joint import (
     STATE_GRID,
     JointIsolationModel,
 )
+from zt_engine.schema import CERT_SCENARIOS
 
 # The five first-order channels (kept for every five-channel caller) ...
 TRUST_COLUMNS = tuple(f"trust_{m.split('_')[0]}" for m in MODEL_ORDER)
@@ -87,6 +92,54 @@ CONTEXT_COLUMNS = CONTEXT_OUTPUT_COLUMNS  # columns produced by the causal conte
 
 def load_config(path: str | Path) -> dict[str, Any]:
     return yaml.safe_load(Path(path).read_text(encoding="utf-8"))
+
+
+FUSE_ROWS = 1_000_000  # rows per block of the per-row fusion laws (bounds their temporaries on the full stream)
+MEMORY_TIMELINE: list[dict[str, Any]] = []  # stage-boundary probes of the last `run_mvp` call
+
+# Knobs that are consumed only once the channels are fitted: movable without a refit (`TrustPipeline.recalibrate`).
+EVAL_TIME_GROUPS: tuple[str, ...] = ("fusion", "session_risk", "hard_gates", "calibration", "policy")
+EVAL_TIME_LEAVES: frozenset[tuple[str, ...]] = frozenset({("models", "m6_joint", "weight"), ("models", "m6_joint", "corroboration_p")})
+BOOKKEEPING_GROUPS: tuple[str, ...] = ("outputs", "raw_data", "processed_data", "evaluation", "zero_shot")
+BOOKKEEPING_LEAVES: frozenset[tuple[str, ...]] = frozenset({("project", "name"), ("project", "device")})
+_POST_FIT_GROUPS: frozenset[str] = frozenset(EVAL_TIME_GROUPS + BOOKKEEPING_GROUPS)
+_MISSING = object()
+
+
+def _leaves(value: Any, prefix: tuple[str, ...] = ()) -> Iterator[tuple[tuple[str, ...], Any]]:
+    """`(path, value)` of every leaf of a nested config (a list is one leaf)."""
+    if isinstance(value, dict):
+        for key, item in value.items():
+            yield from _leaves(item, (*prefix, str(key)))
+    else:
+        yield prefix, value
+
+
+def changed_leaves(before: dict[str, Any], after: dict[str, Any]) -> list[tuple[str, ...]]:
+    """Paths of the config leaves whose value differs between two nested configs (added or removed ones included)."""
+    old, new = (dict(_leaves(config)) for config in (before, after))
+    return sorted(path for path in set(old) | set(new) if old.get(path, _MISSING) != new.get(path, _MISSING))
+
+
+def is_evaluation_time(path: tuple[str, ...]) -> bool:
+    """Whether a config leaf is consumed only after the channels are fitted (so movable without a refit)."""
+    return path in EVAL_TIME_LEAVES or path in BOOKKEEPING_LEAVES or (len(path) > 1 and path[0] in _POST_FIT_GROUPS)
+
+
+def _by_rows(function, *arrays: np.ndarray, rows: int = FUSE_ROWS) -> np.ndarray:
+    """Apply a per-row law block by block: identical values, temporaries bounded by `rows`."""
+    n = len(arrays[0])
+    if n <= rows:
+        return function(*arrays)
+    return np.concatenate([function(*(a[start : start + rows] for a in arrays)) for start in range(0, n, rows)])
+
+
+def memory_probe(stage: str) -> dict[str, Any]:
+    """Resident / peak process memory at a stage boundary (printed, and kept for the metrics JSON)."""
+    rss, peak = process_memory_mb()
+    MEMORY_TIMELINE.append({"stage": stage, "rss_mb": rss, "peak_mb": peak})
+    print(f"[mem] {stage}: rss={rss:,.0f} MB | peak={peak:,.0f} MB", flush=True)
+    return MEMORY_TIMELINE[-1]
 
 
 def period_mask(timestamps: pd.Series, bounds: list[str]) -> np.ndarray:
@@ -105,6 +158,16 @@ class PreparedData:
     dropped_after_test_window: int = 0
 
 
+def held_out_users(df: pd.DataFrame, config: dict[str, Any]) -> frozenset[str]:
+    """The cold-start holdout of a config: role-stratified, seeded, never label-aware. The one
+    `prepare_cert` holds out, so the adversarial suite can name the insiders whose account is seen."""
+    split_cfg = config["split"]
+    test_end = pd.Timestamp(split_cfg["test"][1]) + pd.Timedelta(days=1)
+    frame = df[df["timestamp"] < test_end]
+    roles = frame.groupby("subject_id", observed=True)["subject_role_tier"].first()
+    return select_unseen_users(roles, ratio=float(split_cfg.get("unseen_user_ratio", 0.10)), seed=int(config["project"].get("seed", 42)))
+
+
 def prepare_cert(df: pd.DataFrame, config: dict[str, Any], *, topology_source: pd.DataFrame | None = None) -> PreparedData:
     """Strict split, train-only `dedicated_owner_pc` fit, then causal context injection.
 
@@ -119,13 +182,15 @@ def prepare_cert(df: pd.DataFrame, config: dict[str, Any], *, topology_source: p
     set_purge_train_malicious(bool(config.get("training", {}).get("purge_train_malicious", False)))
     test_end = pd.Timestamp(split_cfg["test"][1]) + pd.Timedelta(days=1)
     dropped = int((df["timestamp"] >= test_end).sum())
-    df = df[df["timestamp"] < test_end].reset_index(drop=True)
+    if dropped:  # keep the caller's frame when nothing is cut: no copy of the largest frame of the run
+        df = df[df["timestamp"] < test_end]
+    df = df.reset_index(drop=True)
     full = df if topology_source is None else topology_source[topology_source["timestamp"] < test_end].reset_index(drop=True)
 
-    roles = df.groupby("subject_id", observed=True)["subject_role_tier"].first()
-    unseen = select_unseen_users(roles, ratio=float(split_cfg.get("unseen_user_ratio", 0.10)), seed=seed)
+    unseen = held_out_users(df, config)
     seen = ~full["subject_id"].isin(unseen).to_numpy()
     train_full = full[period_mask(full["timestamp"], split_cfg["train"]) & seen]
+    train_full.attrs["split"] = "train"  # a private slice: the artifact fitters use it in place
     artifacts = fit_train_only_artifacts(
         train_full, owner_threshold=float(config.get("models", {}).get("dedicated_owner_threshold", 0.60))
     )
@@ -133,11 +198,13 @@ def prepare_cert(df: pd.DataFrame, config: dict[str, Any], *, topology_source: p
     artifacts["fit_users"] = int(train_full["subject_id"].nunique())
     artifacts["fit_rows"] = int(len(train_full))
     del train_full
+    memory_probe("prepare: train-only artifacts fitted")
 
     # Causal context over the complete stream, then sliced down to the evaluated users.
     full_ctx = apply_train_fitted_context(full, artifacts["owner_pc_map"], baseline_stats=artifacts)
+    memory_probe("prepare: causal context injected")
     if topology_source is None:
-        ctx = full_ctx.sort_values("timestamp", kind="stable").reset_index(drop=True)
+        ctx = full_ctx  # already chronological with a fresh RangeIndex: no second sort, no copy
     else:
         if "event_seq" not in df or "event_seq" not in full_ctx:
             raise KeyError("both Parquets need `event_seq`; re-run scripts/run_etl.py")
@@ -155,6 +222,7 @@ def prepare_cert(df: pd.DataFrame, config: dict[str, Any], *, topology_source: p
     assert set(splits.unseen_users) == set(unseen)
     loss_mask = np.zeros(len(ctx), dtype=bool)
     loss_mask[splits.train.index.to_numpy()] = normal_event_mask(splits.train)
+    memory_probe("prepare: temporal / cold-start splits")
     return PreparedData(ctx=ctx, splits=splits, artifacts=artifacts, loss_mask=loss_mask, dropped_after_test_window=dropped)
 
 
@@ -256,10 +324,11 @@ class TrustPipeline:
         train = prepared.splits.train
         for name in ("m1_identity", "m2_device", "m4_permission", "m5_context"):
             self.models[name].fit(train)
+        memory_probe("fit: M1 / M2 / M4 / M5 fitted")
         m3_cfg = self.config.get("models", {}).get("m3_behavior", {})
         # Strictly the train partition: with the non-causal ablation switch a window spanning the
         # 10/31-11/01 boundary would otherwise pull validation steps into the training loss.
-        train = prepared.splits.train.reset_index(drop=True)
+        train = prepared.splits.train  # read positionally by M3 / M6: no copy of the partition
         m3 = self.models["m3_behavior"]
         m3.fit(
             M3TrainData(
@@ -280,13 +349,16 @@ class TrustPipeline:
             train_states = m3.score_frame(train).extras["state_vec"]
             self.models["m6_joint"].fit(train, state_vec=train_states)
             del train_states
+        memory_probe("fit: M1-M5 + M3 + M6 fitted on train")
         self._ctx_frame, self._ctx_scored = prepared.ctx, None
         val_scored = self.score_trust(prepared.splits.val, reuse_ctx=True)
+        memory_probe("fit: full stream scored")
         self._calibrate(val_scored)
         # Release cached training frame/arrays once fit + reference calibration have completed.
         m3._fitted_frame = None
         m3._fitted_cache = None
         gc.collect()
+        memory_probe("fit: calibrated, M3 train cache released")
         self.fit_seconds = time.perf_counter() - started
         return self
 
@@ -346,7 +418,33 @@ class TrustPipeline:
             inactive_offhours_usb_no_step_up=self.inactive_offhours_usb_no_step_up,
         )
 
-    # ------------------------------------------------------------------ scoring
+    # ------------------------------------------------------------------ sensitivity
+    def recalibrate(self, config: dict[str, Any], prepared: PreparedData, *, scored: pd.DataFrame | None = None) -> TrustPipeline:
+        """This pipeline's fitted channels under the evaluation-time knobs of another config.
+
+        Only what is consumed once the channels are fitted may differ - the fusion law (`fusion.*`
+        and the joint channel's `weight` / `corroboration_p`), the U2 session accumulator
+        (`session_risk.*`), the gate budget, the policy thresholds and the SA-ZT flags. Anything
+        `fit` trains with (under `models`, the split, the seed) must be unchanged, and the call
+        refuses it otherwise. The result is a fresh pipeline built from `config` with this one's
+        fitted models, run through the same validation-only calibration `fit` ends with, so its
+        evaluation is comparable with the reference run. `scored` is an already channel-scored
+        context frame of the same stream (a previous result's `_score_context()`), reused instead
+        of scoring the stream again.
+        """
+        foreign = [".".join(path) for path in changed_leaves(self.config, config) if not is_evaluation_time(path)]
+        if foreign:
+            raise ValueError(f"consumed while fitting, so not changeable after the fact: {foreign}")
+        pipe = TrustPipeline(config)
+        pipe.models, pipe.fit_seconds = self.models, self.fit_seconds
+        if scored is None:
+            pipe._ctx_frame = prepared.ctx  # scored in place on first use, exactly as in `fit`
+        else:
+            if len(scored) != len(prepared.ctx):
+                raise ValueError(f"the scored stream has {len(scored)} rows, the prepared one {len(prepared.ctx)}")
+            pipe._ctx_scored = scored
+        pipe._calibrate(pipe.score_trust(prepared.splits.val, reuse_ctx=True))
+        return pipe
     @staticmethod
     def _frame_scores(scored: pd.DataFrame) -> dict[str, Any]:
         from zt_engine.models.base import FrameScores
@@ -362,7 +460,6 @@ class TrustPipeline:
                 trust=scored[col].to_numpy(),
                 confidence=scored[f"conf_{col[6:]}"].to_numpy(),
                 hard_gate=scored[f"gate_{col[6:]}"].to_numpy(dtype=bool),
-                reasons=[[] for _ in range(len(scored))],
                 extras=extras,
             )
         # The second-order channel is present only in a six-channel scored frame.
@@ -371,24 +468,38 @@ class TrustPipeline:
                 trust=scored["trust_m6"].to_numpy(),
                 confidence=scored["conf_m6"].to_numpy(),
                 hard_gate=scored["gate_m6"].to_numpy(dtype=bool),
-                reasons=[[] for _ in range(len(scored))],
             )
         return out
 
-    def score_trust(self, df: pd.DataFrame, *, reuse_ctx: bool = False) -> pd.DataFrame:
-        """Per-model `<S_m, C_m>`, hard gates and fused trust for every row of `df`."""
-        if reuse_ctx and self._ctx_scored is None:
+    def _score_context(self) -> pd.DataFrame:
+        """The cached context frame with every channel's score, scored in place on first use."""
+        if self._ctx_scored is None:
             started = time.perf_counter()
-            self._ctx_scored = self._score(self._ctx_frame)
+            # In place: a second copy of the largest frame of the run (the whole stream) would only
+            # mirror the one the caller already holds.
+            self._ctx_scored = self._score(self._ctx_frame, in_place=True)
             self.batch_scoring_seconds = time.perf_counter() - started
             self.batch_scoring_events = len(self._ctx_scored)
+        return self._ctx_scored
+
+    def score_trust(self, df: pd.DataFrame, *, reuse_ctx: bool = False) -> pd.DataFrame:
+        """Per-model `<S_m, C_m>`, hard gates and fused trust for every row of `df`."""
         if reuse_ctx:
-            scored = self._ctx_scored.loc[df.index].copy()
-            return scored
+            return self._score_context().loc[df.index].copy()
         return self._score(df.reset_index(drop=True))
 
-    def _score(self, df: pd.DataFrame) -> pd.DataFrame:
-        scored = df.copy()
+    def test_view(self, index: pd.Index, *, guard: bool | None = None) -> RowMaskView:
+        """The rows at `index` (positions of the context frame) of the scored stream, with policy
+        decisions, as a column view: the input of the test-split evaluation, without copying the rows."""
+        full = self._score_context()
+        positions = np.asarray(index)
+        rows = np.zeros(len(full), dtype=bool)
+        rows[positions] = True
+        decisions = pd.Series(self.decide(RowMaskView(full, rows), guard=guard), index=positions)
+        return RowMaskView(full, rows, extra={"decision": decisions})
+
+    def _score(self, df: pd.DataFrame, *, in_place: bool = False) -> pd.DataFrame:
+        scored = df if in_place else df.copy()
         frame_scores: dict[str, Any] = {}
         for name in self.active_models:
             short = name.split("_")[0]
@@ -414,11 +525,13 @@ class TrustPipeline:
         """(Re)apply hard gates + fusion + causal U2 session risk on a scored frame."""
         frame_scores = frame_scores if frame_scores is not None else self._frame_scores(scored)
         gates = compute_hard_gates(scored, frame_scores, enabled=self.enabled_gates)
-        ungated = self._fuse_law(self._model_matrix(scored, self.trust_columns), self._model_matrix(scored, self.conf_columns))
+        trust = self._model_matrix(scored, self.trust_columns)
+        confidence = self._model_matrix(scored, self.conf_columns)
+        ungated = self._fuse_law(trust, confidence)
         session_trust = self.session_risk.apply_frame(scored, ungated, gates.mask)
         scored["hard_gated"] = gates.mask
         scored["gate_reason"] = gates.reason
-        scored["uncertainty"] = fuse_frame_scores(frame_scores)["uncertainty"]
+        scored["uncertainty"] = self._uncertainty(trust, confidence)
         scored["trust_ungated"] = ungated
         scored["trust_session"] = session_trust
         scored["trust_fused"] = np.where(gates.mask, 0.0, session_trust)
@@ -438,9 +551,18 @@ class TrustPipeline:
     def _fuse_law(self, trust: np.ndarray, confidence: np.ndarray) -> np.ndarray:
         """Fused trust before hard gates: the calibrated tail law, or the plain mean if unfitted."""
         if self.fusion.is_fitted:
-            return self.fusion.fuse(trust, confidence)
-        return fuse_frame_scores({name: FrameScores(trust[:, i], confidence[:, i], np.zeros(len(trust), dtype=bool), [])
-                                  for i, name in enumerate(self.active_models)})["trust_fused"]
+            return _by_rows(self.fusion.fuse, trust, confidence)
+
+        def plain(t: np.ndarray, c: np.ndarray) -> np.ndarray:
+            zeros = np.zeros(len(t), dtype=bool)
+            return fuse_frame_scores({name: FrameScores(t[:, i], c[:, i], zeros) for i, name in enumerate(self.active_models)})["trust_fused"]
+
+        return _by_rows(plain, trust, confidence)
+
+    def _uncertainty(self, trust: np.ndarray, confidence: np.ndarray) -> np.ndarray:
+        """The reference law's epistemic uncertainty (`fuse_frame_scores`), law applied block by block."""
+        weights = np.array([DEFAULT_WEIGHTS[name] for name in self.active_models], dtype=np.float64)
+        return _by_rows(lambda t, c: _mean_fuse(t, c, weights)[1], trust, confidence)
 
     def _fuse_trust(self, scored: pd.DataFrame, gate_mask: np.ndarray) -> np.ndarray:
         return np.where(gate_mask, 0.0, self._fuse_law(self._model_matrix(scored, self.trust_columns), self._model_matrix(scored, self.conf_columns)))
@@ -552,17 +674,21 @@ class TrustPipeline:
         return pipe
 
 
-def evaluate_split(scored: pd.DataFrame, thresholds: dict[str, float]) -> dict[str, Any]:
-    """Low-FPR metrics (risk score) + operational metrics at the val-calibrated block threshold."""
-    blocked = scored["decision"].isin(BLOCKING).to_numpy()
+def evaluate_split(scored: pd.DataFrame, thresholds: dict[str, float], *, rows: np.ndarray | None = None) -> dict[str, Any]:
+    """Low-FPR metrics (risk score) + operational metrics at the val-calibrated block threshold.
+
+    `rows` (a boolean mask over `scored`) restricts the evaluation to a user slice without copying it."""
+    pick = (lambda column: column.to_numpy()) if rows is None else (lambda column: column.to_numpy()[rows])
+    blocked = pick(scored["decision"].isin(BLOCKING))
     if "risk_rank" not in scored:
         raise KeyError("risk_rank missing: score the frame with TrustPipeline.score()")
-    risk = scored["risk_rank"].to_numpy()
+    risk = pick(scored["risk_rank"])
     labels = {
-        "malicious_event": scored["eval_is_malicious_event"].to_numpy(dtype=bool),
-        "insider_window": scored["eval_is_insider_window"].to_numpy(dtype=bool),
+        "malicious_event": pick(scored["eval_is_malicious_event"]).astype(bool),
+        "insider_window": pick(scored["eval_is_insider_window"]).astype(bool),
     }
-    out: dict[str, Any] = {"events": int(len(scored)), "users": int(scored["subject_id"].nunique())}
+    subjects = pick(scored["subject_id"])
+    out: dict[str, Any] = {"events": int(len(risk)), "users": int(pd.Series(subjects).nunique())}
     for name, y in labels.items():
         out[name] = {
             **compute_low_fpr_metrics(y, risk),
@@ -572,10 +698,21 @@ def evaluate_split(scored: pd.DataFrame, thresholds: dict[str, float]) -> dict[s
     return out
 
 
-def evaluate_cert(pipe: TrustPipeline, prepared: PreparedData) -> dict[str, Any]:
+def evaluate_cert(
+    pipe: TrustPipeline, prepared: PreparedData, *, keep_test_scores: bool = False
+) -> dict[str, Any] | tuple[dict[str, Any], pd.DataFrame]:
+    """Val / test / seen / cold-start evaluation of a fitted pipeline on the prepared CERT data.
+
+    With `keep_test_scores` the scored test events are returned next to the metrics: the fused score
+    and every channel's trust per event, all the user-level bootstrap and the DeLong tests need
+    (Table A rows included) without scoring the stream a second time."""
     splits, thresholds = prepared.splits, pipe.thresholds
-    seen_test = splits.test[~splits.test["subject_id"].isin(splits.unseen_users).to_numpy()]
-    unseen_insiders = splits.unseen_users & set(splits.test.loc[splits.test["eval_scenario_id"] > 0, "subject_id"].astype(str))
+    seen = ~splits.test["subject_id"].isin(splits.unseen_users).to_numpy()
+    # Insiders with answer-keyed events in test, split by whether their own account was held out.
+    # Recorded per run: with four observable insiders (r6.2) the seed decides who is unseen, and
+    # the cold-start numbers must not be read as model variance.
+    test_insiders = sorted(set(insider_identity(splits.test)[splits.test["eval_is_malicious_event"].to_numpy(dtype=bool)]))
+    unseen_insiders = [user for user in test_insiders if user in splits.unseen_users]
     result: dict[str, Any] = {
         "thresholds": thresholds,
         "hard_gates": {
@@ -587,32 +724,39 @@ def evaluate_cert(pipe: TrustPipeline, prepared: PreparedData) -> dict[str, Any]
         "splits": {
             "train": {"events": int(len(splits.train)), "users": int(splits.train["subject_id"].nunique())},
             "val": {"events": int(len(splits.val)), "users": int(splits.val["subject_id"].nunique())},
+            "val_positives": int(splits.val["eval_is_malicious_event"].sum()),
             "test": {"events": int(len(splits.test)), "users": int(splits.test["subject_id"].nunique())},
             "unseen_users": len(splits.unseen_users),
             "unseen_insiders": len(unseen_insiders),
+            "test_insiders": {"seen": [u for u in test_insiders if u not in unseen_insiders], "unseen": unseen_insiders},
             "dropped_after_test_window": prepared.dropped_after_test_window,
         },
-        "val": evaluate_split(pipe.score(splits.val, reuse_ctx=True), thresholds),
-        "test": evaluate_split(pipe.score(splits.test, reuse_ctx=True), thresholds),
-        "test_seen_users": evaluate_split(pipe.score(seen_test, reuse_ctx=True), thresholds),
-        "test_unseen_users_cold_start": evaluate_split(pipe.score(splits.unseen_users_test, reuse_ctx=True), thresholds),
     }
-    test_scored = pipe.score(splits.test, reuse_ctx=True)
-    result["test_false_block_rates"] = compute_industrial_false_block_rates(test_scored, test_scored["decision"].isin(BLOCKING).to_numpy())
+    # The test rows are read through a column view of the scored stream: copying them out of the
+    # full frame would hold a quarter of the stream a second time for the whole evaluation.
+    test_scored = pipe.test_view(splits.test.index)
+    result.update(
+        val=evaluate_split(pipe.score(splits.val, reuse_ctx=True), thresholds),
+        test=evaluate_split(test_scored, thresholds),
+        test_seen_users=evaluate_split(test_scored, thresholds, rows=seen),
+        test_unseen_users_cold_start=evaluate_split(test_scored, thresholds, rows=~seen),
+    )
+    blocked_guarded = test_scored["decision"].isin(BLOCKING).to_numpy()
+    result["test_false_block_rates"] = compute_industrial_false_block_rates(test_scored, blocked_guarded)
     result["per_scenario"] = per_scenario_recall(test_scored)
-    result["pre_exfiltration_lead_time"] = compute_pre_exfil_lead_time(test_scored, test_scored["decision"].isin(BLOCKING).to_numpy())
-    gate_counts = test_scored.loc[test_scored["hard_gated"], "gate_reason"].value_counts()
+    result["pre_exfiltration_lead_time"] = compute_pre_exfil_lead_time(test_scored, blocked_guarded)
+    gated = test_scored["hard_gated"].to_numpy(dtype=bool)
+    gate_counts = pd.Series(test_scored["gate_reason"].to_numpy()[gated]).value_counts()
     result["test_gate_fires"] = {str(k): int(v) for k, v in gate_counts.items()}
     result["test_decisions"] = dict(pd.Series(decision_values(test_scored["decision"].to_numpy())).value_counts().items())
-    # Guard on / off on the same scores, so both columns are directly comparable.
-    unguarded = test_scored.copy()
-    unguarded["decision"] = pipe.decide(unguarded, guard=False)
+    # Guard on / off on the same scores, so both rows are directly comparable: the guard-off view
+    # only overlays another decision column, nothing is copied or switched in place.
+    unguarded = pipe.test_view(splits.test.index, guard=False)
+    blocked_unguarded = unguarded["decision"].isin(BLOCKING).to_numpy()
     result["test_policy_guard_off"] = evaluate_split(unguarded, thresholds)
-    result["false_block_rates_guard_off"] = compute_industrial_false_block_rates(
-        unguarded, unguarded["decision"].isin(BLOCKING).to_numpy()
-    )
+    result["false_block_rates_guard_off"] = compute_industrial_false_block_rates(unguarded, blocked_unguarded)
     benign_test = labeled_benign_mask(test_scored)
-    guarded = unguarded["decision"].isin(BLOCKING).to_numpy() & ~test_scored["decision"].isin(BLOCKING).to_numpy()
+    guarded = blocked_unguarded & ~blocked_guarded
     result["own_host_readonly_guard"] = {
         "rule": "read-only access on the own terminal with no export channel: step-up instead of a "
                 "score-driven block (never overrides a hard gate); no asset name is inspected",
@@ -634,7 +778,17 @@ def evaluate_cert(pipe: TrustPipeline, prepared: PreparedData) -> dict[str, Any]
     }
     result["fit_seconds"] = pipe.fit_seconds
     result["m3_train_log"] = pipe.models["m3_behavior"].train_log
-    return result
+    if not keep_test_scores:
+        return result
+    scores: dict[str, np.ndarray] = {"risk_rank": test_scored["risk_rank"].to_numpy(), "blocked": blocked_guarded}
+    scores.update({name: test_scored[col].to_numpy() for name, col in zip(MODEL_ORDER, TRUST_COLUMNS)})
+    scores.update(
+        m6_joint=test_scored["trust_m6"].to_numpy() if "trust_m6" in test_scored else None,
+        trust_ungated=test_scored["trust_ungated"].to_numpy(),
+        trust_session=test_scored["trust_session"].to_numpy(),
+        hard_gated=test_scored["hard_gated"].to_numpy(dtype=bool),
+    )
+    return result, test_score_frame(test_scored, {k: v for k, v in scores.items() if v is not None})
 
 
 ABLATION_KEYS = (
@@ -720,12 +874,11 @@ def spedia_without_m2(scored: pd.DataFrame, enabled_gates: tuple[str, ...], fusi
 
 def test_only(pipe: TrustPipeline, prepared: PreparedData) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any]]:
     """Test-split evaluation of a pipeline (scores, false-block rates, guard-on and guard-off)."""
-    test = pipe.score(prepared.splits.test, reuse_ctx=True)
-    off = test.copy()
-    off["decision"] = pipe.decide(off, guard=False)
+    guarded = pipe.test_view(prepared.splits.test.index)
+    off = pipe.test_view(prepared.splits.test.index, guard=False)  # another decision column, same scores
     return (
-        evaluate_split(test, pipe.thresholds),
-        compute_industrial_false_block_rates(test, test["decision"].isin(BLOCKING).to_numpy()),
+        evaluate_split(guarded, pipe.thresholds),
+        compute_industrial_false_block_rates(guarded, guarded["decision"].isin(BLOCKING).to_numpy()),
         evaluate_split(off, pipe.thresholds),
         compute_industrial_false_block_rates(off, off["decision"].isin(BLOCKING).to_numpy()),
     )
@@ -747,13 +900,21 @@ def purge_summary(block: dict[str, Any], fb: dict[str, Any], block_off: dict[str
     }
 
 
+def _scenario_order(keys) -> list[int]:
+    """Scenario numbers of `scenario_<n>` keys, ascending."""
+    return sorted(int(str(k).split("_")[1]) for k in keys)
+
+
 def per_scenario_recall(test_scored: pd.DataFrame) -> dict[str, Any]:
+    """Per scenario with answer-keyed events in the test split; an insider is `insider_identity`."""
     blocked = test_scored["decision"].isin(BLOCKING).to_numpy()
     out: dict[str, Any] = {}
     malicious = test_scored["eval_is_malicious_event"].to_numpy(dtype=bool)
-    for scenario in (1, 2, 3, 4):
-        rows = malicious & (test_scored["eval_scenario_id"].to_numpy() == scenario)
-        users = test_scored.loc[rows, "subject_id"].astype(str)
+    scenario_id = test_scored["eval_scenario_id"].to_numpy()
+    insiders = insider_identity(test_scored)
+    for scenario in (s for s in CERT_SCENARIOS if (malicious & (scenario_id == s)).any()):
+        rows = malicious & (scenario_id == scenario)
+        users = pd.Series(insiders[rows])
         user_recall = (
             pd.Series(blocked[rows]).groupby(users.to_numpy()).any().mean() if len(users) else float("nan")
         )
@@ -762,6 +923,7 @@ def per_scenario_recall(test_scored: pd.DataFrame) -> dict[str, Any]:
             "blocked_events": int((rows & blocked).sum()),
             "event_recall": float((rows & blocked).sum() / rows.sum()) if rows.sum() else None,
             "insiders_in_test": int(users.nunique()),
+            "insiders": sorted(set(users)),
             "user_recall": float(user_recall) if len(users) else None,
         }
     return out
@@ -906,15 +1068,20 @@ def measure_latency(
     from zt_engine.engine.mock_pep import MockDualLayerPEP, PEPMode
     from zt_engine.online import OnlineScorer
 
-    ctx = prepared.ctx.sort_values("timestamp", kind="stable")
+    # Chronological with a fresh RangeIndex (prepare_cert). The test rows are addressed by their
+    # positions and the per-subject streams by categorical codes: neither needs a copy of them.
+    ctx = prepared.ctx
     rng = np.random.RandomState(seed)
-    test_rows = ctx.loc[prepared.splits.test.index]
-    chosen = rng.permutation(sorted(set(test_rows["subject_id"].astype(str))))[:subjects]
+    test_positions = prepared.splits.test.index.to_numpy()
+    chosen = rng.permutation(sorted(set(prepared.splits.test["subject_id"].astype(str))))[:subjects]
+    subject_codes, subject_labels = pd.factorize(ctx["subject_id"])
+    subject_codes = np.asarray(subject_codes)
+    label_code = {str(label): code for code, label in enumerate(subject_labels)}
     scorer, pep = OnlineScorer(pipe), MockDualLayerPEP(PEPMode.MODE2_DUAL_LAYER)
     timed, cpu_timed, online = [], [], {}
     for subject in chosen:
-        stream = ctx[ctx["subject_id"].astype(str) == subject]
-        candidates = stream.index[stream.index.isin(test_rows.index)].to_numpy()
+        stream = ctx[subject_codes == label_code[str(subject)]]
+        candidates = stream.index[stream.index.isin(test_positions)].to_numpy()
         picks = set(rng.choice(candidates, size=min(max(n_samples // max(len(chosen), 1), 1), len(candidates)), replace=False))
         for label, row in stream.iterrows():
             started, cpu_started = time.perf_counter(), time.process_time()
@@ -925,7 +1092,10 @@ def measure_latency(
                 cpu_timed.append((time.process_time() - cpu_started) * 1000.0)
                 online[label] = verdict
     ms = np.array(timed)
-    batch = pipe.score(prepared.splits.test, reuse_ctx=True)
+    # The batch scores of the sampled events only: the whole test split is not copied for 200 rows.
+    labels = np.fromiter(online, dtype=np.int64)
+    batch = pipe._score_context().loc[labels].copy()
+    batch["decision"] = pipe.decide(batch)
     return {
         "single_request_mean_ms": float(ms.mean()),
         "single_request_p50_ms": float(np.percentile(ms, 50)),
@@ -971,14 +1141,15 @@ def run_mvp(
     ckpt_dir.mkdir(parents=True, exist_ok=True)
 
     print(f"[run_mvp] Loading CERT ({proc['cert_parquet']}) ...", flush=True)
-    cert = load_canonical(base / proc["cert_parquet"], vocab_path)
-    topology = None
-    if config.get("context", {}).get("owner_fit_scope", "full_train") == "full_train":
-        full_parquet = proc.get("cert_full_parquet", proc["cert_parquet"])
-        if Path(proc["cert_parquet"]).name != Path(full_parquet).name:
-            topology = load_topology_source(base / full_parquet)
+    MEMORY_TIMELINE.clear()
+    cert, topology = load_cert_stream(config, base, vocab_path)
+    memory_probe("load: CERT parquet(s) decoded")
     print(f"[run_mvp] Loaded {len(cert):,} rows ({cert['subject_id'].nunique()} users). Preparing causal context & splits ...", flush=True)
     prepared = prepare_cert(cert, config, topology_source=topology)
+    # Only Ablation B reads the raw stream again: it reloads it, so the largest frame of the run is
+    # not held (on top of the context-injected copy and the splits) through the whole evaluation.
+    cert = topology = None
+    gc.collect()
     ckpt_path = ckpt_dir_check(base, config)
     resume = (os.environ.get("ZT_RESUME") == "1") or eval_checkpoint
     if resume and ckpt_path.exists():
@@ -996,7 +1167,12 @@ def run_mvp(
         pipe.save(ckpt_path)
     print(f"[run_mvp] Primary model ready (fit_seconds={pipe.fit_seconds:.1f}s, device={pipe.models['m3_behavior'].device}). Evaluating CERT ...", flush=True)
 
-    results = evaluate_cert(pipe, prepared)
+    results, test_scores = evaluate_cert(pipe, prepared, keep_test_scores=True)
+    memory_probe("eval: CERT scored and evaluated")
+    # Per-event test scores: the input of the user-level bootstrap and the DeLong tests, persisted
+    # before anything else so the significance tables never need a second scoring of the stream.
+    write_test_scores(out_dir / "test_scores_t01.parquet", test_scores)
+    del test_scores
     print("[run_mvp] Evaluating CERT -> SPEDIA transfer ...", flush=True)
     spedia_started = time.perf_counter()
     spedia = load_canonical(base / proc["spedia_parquet"], vocab_path, dataset_key="spedia")
@@ -1011,6 +1187,7 @@ def run_mvp(
         "batch_amortized_cert_ms_per_event": 1000.0 * pipe.batch_scoring_seconds / max(pipe.batch_scoring_events, 1),
         "batch_amortized_spedia_ms_per_event": 1000.0 * spedia_seconds / max(len(spedia_scored), 1),
     }
+    memory_probe("eval: latency measured")
     results["topology_fit"] = {k: v for k, v in prepared.artifacts.items() if k in ("fit_scope", "fit_users", "fit_rows", "fit_split")} | {
         "owned_hosts": len(prepared.artifacts["owner_pc_map"]),
         "host_owner_known_rate": float(prepared.ctx["host_owner_known"].mean()),
@@ -1041,6 +1218,7 @@ def run_mvp(
     gc.collect()
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
+    memory_probe("primary evaluation released")
 
     if do_ablation_b and not resume:
         alt_prepared, alt_pipe = None, None
@@ -1048,7 +1226,9 @@ def run_mvp(
             alt_purge = not primary_purge
             print(f"[run_mvp] Running Ablation B secondary fit (purge_train_malicious={alt_purge}) ...", flush=True)
             alt_config = {**config, "training": {**config.get("training", {}), "purge_train_malicious": alt_purge}}
-            alt_prepared = prepare_cert(cert, alt_config, topology_source=topology)
+            alt_cert, alt_topology = load_cert_stream(config, base, vocab_path)
+            alt_prepared = prepare_cert(alt_cert, alt_config, topology_source=alt_topology)
+            del alt_cert, alt_topology
             alt_pipe = TrustPipeline(alt_config).fit(alt_prepared)
             alt_summary = purge_summary(*test_only(alt_pipe, alt_prepared))
             results["ablation_b_purge_train_malicious"] = {
@@ -1069,10 +1249,10 @@ def run_mvp(
             "true_clean_baseline": primary_summary if primary_purge else None,
             "false_fully_unsupervised": None if primary_purge else primary_summary,
         }
-    del cert, topology
     gc.collect()
 
     results["peak_memory_mb"] = peak_memory_mb()
+    results["memory_timeline"] = list(MEMORY_TIMELINE) + [{"stage": "end of run", "rss_mb": process_memory_mb()[0], "peak_mb": results["peak_memory_mb"]}]
     results["total_runtime_seconds"] = time.perf_counter() - started
     (out_dir / "mvp_metrics.json").write_text(json.dumps(to_jsonable(results), ensure_ascii=False, indent=2), encoding="utf-8")
     (out_dir / "mvp_summary.md").write_text(render_summary_md(results), encoding="utf-8")
@@ -1083,6 +1263,20 @@ def run_mvp(
 def decision_values(actions: np.ndarray) -> list[str]:
     """Stable string labels (`"BLOCK"`, ...) independent of the Enum repr."""
     return [a.value if hasattr(a, "value") else str(a) for a in np.asarray(actions, dtype=object)]
+
+
+def load_cert_stream(config: dict[str, Any], base: Path, vocab_path: Path) -> tuple[pd.DataFrame, pd.DataFrame | None]:
+    """The evaluated CERT frame and, for a user subset, the full stream its topology is fitted on."""
+    from zt_engine.etl.build_parquet import load_canonical
+
+    proc = config["processed_data"]
+    cert = load_canonical(base / proc["cert_parquet"], vocab_path)
+    topology = None
+    if config.get("context", {}).get("owner_fit_scope", "full_train") == "full_train":
+        full_parquet = proc.get("cert_full_parquet", proc["cert_parquet"])
+        if Path(proc["cert_parquet"]).name != Path(full_parquet).name:
+            topology = load_topology_source(base / full_parquet)
+    return cert, topology
 
 
 def load_topology_source(full_parquet: str | Path) -> pd.DataFrame:
@@ -1171,13 +1365,14 @@ def render_summary_md(results: dict[str, Any]) -> str:
     ):
         lines.append(f"| {label} | {fb[key]['events']} | {_pct(fb[key]['false_block_rate'])} |")
     lines += ["", "## Per-scenario (test, malicious events)", "", "| Scenario | Events in test | Blocked | Event recall | Insiders | User recall |", "| --- | --- | --- | --- | --- | --- |"]
-    for scenario in (1, 2, 3, 4):
+    for scenario in _scenario_order(results["per_scenario"]):
         s = results["per_scenario"][f"scenario_{scenario}"]
         lines.append(
             f"| S{scenario} | {s['malicious_events_in_test']} | {s['blocked_events']} | {_pct(s['event_recall'])} | {s['insiders_in_test']} | {_pct(s['user_recall'])} |"
         )
     if "pre_exfiltration_lead_time" in results:
         lead = results["pre_exfiltration_lead_time"]
+        rows = [("Overall", lead["overall"]), *((f"S{s}", lead["by_scenario"][f"scenario_{s}"]) for s in _scenario_order(lead["by_scenario"]))]
         lines += [
             "",
             "## Pre-Exfiltration Lead Time (BTCE-aligned, test insiders)",
@@ -1185,7 +1380,7 @@ def render_summary_md(results: dict[str, Any]) -> str:
             "| Scope | Insiders | Detected | Pre-Exfil Rate | Median Lead Before End (h) | Median MTTD (min) |",
             "| --- | --- | --- | --- | --- | --- |",
         ]
-        for label, row in [("Overall", lead["overall"]), *((f"S{s}", lead["by_scenario"][f"scenario_{s}"]) for s in (1, 2, 3, 4))]:
+        for label, row in rows:
             lh = "n/a" if row["median_lead_time_before_end_hours"] is None else f"{row['median_lead_time_before_end_hours']:.2f}"
             mttd = "n/a" if row["median_mttd_minutes"] is None else f"{row['median_mttd_minutes']:.1f}"
             lines.append(

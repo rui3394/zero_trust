@@ -647,7 +647,10 @@ def test_colab_config_has_every_key_the_pipeline_reads() -> None:
     from zt_engine.models.m3_behavior import resolve_device
     from zt_engine.pipeline import load_config
 
-    for name in ("mvp_local_cpu.yaml", "colab_t4_full.yaml"):
+    for name in (
+        "mvp_local_cpu.yaml", "mvp_local_r62_cpu.yaml",
+        "colab_t4_full.yaml", "colab_t4_full_r62.yaml", "colab_t4_full_r62_calendar.yaml",
+    ):
         config = load_config(ROOT / "configs" / name)
         proc = config["processed_data"]
         for key in ("cert_parquet", "spedia_parquet", "vocab_maps_json", "etl_audit_json"):

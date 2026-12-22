@@ -149,6 +149,34 @@ def test_run_mvp_end_to_end_on_synthetic_corpus(corpus: Path) -> None:
     assert (written / "mvp_metrics.json").exists() and (written / "mvp_summary.md").exists()
     assert "Ablation A" in (written / "mvp_summary.md").read_text(encoding="utf-8")
 
+    # The persisted per-event test scores reproduce every reported test-row metric without the
+    # stream: the significance tables are computed from this file and nothing else.
+    from zt_engine.eval.metrics import compute_low_fpr_metrics
+    from zt_engine.eval.statistics import KEY_COLUMNS, load_run_scores, significance_report
+
+    scores = pd.read_parquet(written / "test_scores_t01.parquet")
+    assert list(scores.columns[: len(KEY_COLUMNS)]) == list(KEY_COLUMNS) and len(scores) == results["test"]["events"]
+    y = scores["malicious"].to_numpy(dtype=bool)
+    assert compute_low_fpr_metrics(y, scores["risk_rank"].to_numpy()) == {
+        k: v for k, v in results["test"]["malicious_event"].items() if k != "blocked_at_operating_point"
+    }
+    assert int(scores["blocked"].sum()) == results["test_decisions"]["BLOCK"]
+    # Every Table A row is recomputable from the file: a channel's risk is `1 - trust`.
+    risks = {
+        **{name: 1.0 - scores[name].to_numpy(dtype=float) for name in results["active_models"]},
+        "Fusion_noGate": 1.0 - scores["trust_ungated"].to_numpy(dtype=float),
+        "HardGates_only": scores["hard_gated"].to_numpy(dtype=float),
+        "Full_System": scores["risk_rank"].to_numpy(),
+    }
+    for name, row in results["ablation_a_cert_test_modules"].items():
+        assert {k: v for k, v in compute_low_fpr_metrics(y, risks[name]).items() if k in row} == row, name
+    rival = scores[list(KEY_COLUMNS)].assign(score=np.random.RandomState(0).permutation(scores["risk_rank"].to_numpy()))
+    rival.to_parquet(written / "test_scores_rival.parquet", index=False)
+    frame = load_run_scores(written, {"t01": ("test_scores_t01.parquet", "risk_rank"), "rival": ("test_scores_rival.parquet", "score")})
+    report = significance_report(frame, reference="t01", n_resamples=20)
+    assert report["point"]["t01"]["roc_auc"] == results["test"]["malicious_event"]["roc_auc"]
+    assert set(report["delong_roc"]) == {"rival"} and 0.0 <= report["delong_roc"]["rival"]["p"] <= 1.0
+
 
 def test_replay_demo_runs_on_the_synthetic_corpus(corpus: Path) -> None:
     from zt_engine.demo import run_stories, summarize, write_outputs

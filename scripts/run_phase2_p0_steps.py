@@ -296,7 +296,7 @@ def summarize_run(
         "decoy_hit_fb": fb["benign_decoy_file_hit"]["false_block_rate"],
         "employee_decoy_hit_fb": fb["benign_employee_decoy_file_hit"]["false_block_rate"],
         "benign_block_rate": fb["benign_overall"]["false_block_rate"],
-        **{f"s{i}_recall": metrics["per_scenario"][f"scenario_{i}"]["event_recall"] for i in (1, 2, 3, 4)},
+        **{f"s{i}_recall": (metrics["per_scenario"].get(f"scenario_{i}") or {}).get("event_recall") for i in range(1, 6)},
         "btce_pre_exfil_rate": metrics["pre_exfiltration_lead_time"]["overall"]["pre_exfil_rate"],
         "state_grid": latency.get("state_grid"),
         "subjects": latency.get("subjects"),
@@ -408,7 +408,8 @@ def command_collect(args: argparse.Namespace) -> None:
           _pct(row["employee_decoy_hit_fb"]), _pct(row["benign_block_rate"]), _pct(row["btce_pre_exfil_rate"])] for row in main],
     )
     lines += ["", "## Scenario recall", ""]
-    lines += _table(["Step", "S1", "S2", "S3", "S4"], [[row["run"], *(_pct(row[f"s{i}_recall"]) for i in (1, 2, 3, 4))] for row in main])
+    present = [i for i in range(1, 6) if any(row[f"s{i}_recall"] is not None for row in main)]
+    lines += _table(["Step", *(f"S{i}" for i in present)], [[row["run"], *(_pct(row[f"s{i}_recall"]) for i in present)] for row in main])
     lines += ["", "## Single modules on the test split (standalone, no gates)", ""]
     lines += _table(
         ["Step", "M3 PR-AUC", "M5 PR-AUC", "M6 ROC-AUC", "M6 PR-AUC", "M6 R@0.1%", "M6 R@1%", "Fusion PR-AUC (no gate)"],
