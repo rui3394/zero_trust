@@ -157,6 +157,10 @@ def test_slow_evasion_spreads_the_keyed_events_and_keeps_the_answer_key() -> Non
     assert squeezed_stats["slow"]["insiders"]["U00"]["spacing_hours"] < 24.0
     # Integer-nanosecond arithmetic on a whole-minute grid: no float smear of the clock times.
     assert bool((small["timestamp"].to_numpy().astype("datetime64[ns]").astype(np.int64) % 1_000_000_000 == 0).all())
+    # The burst (every pair of keyed events a minute apart) is taken apart: no consecutive pair is left inside the
+    # default 4 h session reset window, the window U2 accumulates over.
+    assert record["session_reset_gap_hours"] == 4.0
+    assert record["pairs_within_session_reset"] == {"total": 18, "before": 18, "after": 0}
 
 
 def test_cover_evasion_inserts_benign_neighbours_around_every_keyed_event() -> None:
@@ -201,11 +205,41 @@ def test_slow_evasion_keeps_every_keyed_event_in_its_own_month() -> None:
     assert (after[keyed].max() < np.datetime64("2011-03-01")).tolist()
     assert (_causal_ldap_absent_streak(frame) == streak).all()  # the streak of every event is unchanged
     assert record["insiders"]["U00"]["months"] == 1 and record["insiders"]["U00"]["spacing_hours"] < 24.0
+    assert record["insiders"]["U00"]["spacing_hours"] > 4.0 and record["insiders"]["U00"]["pairs_within_session_reset_after"] == 0  # compressed, still apart
     # The counterfactual the confinement prevents: one keyed event pushed into March reads as a second roster-less month.
     strayed = frame.copy()
     strayed.loc[strayed.index[np.flatnonzero(keyed)[0]], "timestamp"] = pd.Timestamp("2011-03-01 00:30")
     strayed = strayed.sort_values("timestamp", kind="stable").reset_index(drop=True)
     assert (_causal_ldap_absent_streak(strayed)[strayed["eval_is_malicious_event"].to_numpy()] == 2).any()
+
+
+def _late_night_stream() -> pd.DataFrame:
+    """`_stream()` with U00's campaign starting late at night and continuing early the next morning."""
+    frame = _stream()
+    rows = np.flatnonzero((_subjects(frame) == "U00") & frame["eval_is_malicious_event"].to_numpy())
+    clock = pd.to_datetime(pd.Timestamp("2011-02-01 23:30") + pd.to_timedelta(np.r_[0, 150, 151 + np.arange(8)], unit="m"))
+    frame.loc[frame.index[rows], "timestamp"] = clock  # 23:30, then 02:00 the next day, then a minute apart
+    return frame
+
+
+def test_slow_evasion_counts_the_pairs_the_session_accumulator_can_still_bridge() -> None:
+    """The step is not the gap: each event keeps its own time of day, so a late-evening event followed by an
+    early-morning one stays closer together than a day. Such pairs are what U2 can still accumulate over;
+    the record counts them instead of forcing them apart."""
+    record = evade_slow(_late_night_stream(), CONFIG)
+    u00 = record["insiders"]["U00"]
+    assert u00["consecutive_pairs"] == 9 and u00["pairs_within_session_reset_before"] == 9
+    assert u00["spacing_hours"] == 24.0 and u00["pairs_within_session_reset_after"] == 1
+    assert record["pairs_within_session_reset"] == {"total": 18, "before": 18, "after": 1} and record["session_reset_gap_hours"] == 4.0
+    frame = _late_night_stream()
+    evade_slow(frame, CONFIG)
+    rows = np.flatnonzero((_subjects(frame) == "U00") & frame["eval_is_malicious_event"].to_numpy())
+    placed = pd.DatetimeIndex(frame.loc[frame.index[rows], "timestamp"].to_numpy())
+    assert placed[1] - placed[0] == pd.Timedelta(hours=2, minutes=30)  # one day apart on the calendar, 2.5 h apart on the clock
+    # The window is the config's: a reset gap shorter than that pair counts it as split (and the first pair of the
+    # original campaign, 2.5 h apart, as already split before the move).
+    narrow = evade_slow(_late_night_stream(), {**CONFIG, "session_risk": {"reset_gap_sec": 3600.0}})
+    assert narrow["session_reset_gap_hours"] == 1.0 and narrow["pairs_within_session_reset"] == {"total": 18, "before": 17, "after": 0}
 
 
 def test_cover_evasion_never_leaves_the_keyed_events_month_or_the_test_period() -> None:
@@ -343,9 +377,13 @@ def test_adversarial_worker_fits_poisoned_streams_and_rescores_evasion_with_the_
     assert clean["t01"]["positives"] == poisoned["t01"]["positives"] == evaded["t01"]["positives"] > 0
     assert all(evaded[m]["fit_seconds"] is None for m in ("t01", "isolation_forest", "isfl_ae"))  # nothing was fitted
     assert clean["t01"]["fit_seconds"] > 0 and evaded["manipulation"]["slow"]["insiders"]  # ... and the attack was spread
+    # The slow record says what U2 can still accumulate over: pairs of keyed events inside the session reset window.
+    pairs = evaded["manipulation"]["slow"]["pairs_within_session_reset"]
+    assert pairs["total"] > 0 and pairs["after"] <= pairs["before"] <= pairs["total"]
     text = (root / "adversarial_results.md").read_text(encoding="utf-8")
     assert "| `clean` |" in text and "| `poison:0.05` |" in text and "| `evade:slow` |" in text
     assert "T01 V2.0 (ours)" in text and "ISFL-AE (TIFS'26)" in text and driver.FIT_SOURCE["clean"] in text
+    assert "## Slow evasion: in-month steps and session linkage" in text and f"{pairs['before']}/{pairs['total']} before -> {pairs['after']}/{pairs['total']} after" in text
     # A user-subset config (cert_parquet != cert_full_parquet) is refused: the suite poisons the whole stream.
     config["processed_data"]["cert_full_parquet"] = "data/processed/cert_full.parquet"
     (base / "config.yaml").write_text(yaml.safe_dump(config), encoding="utf-8")

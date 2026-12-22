@@ -1,8 +1,8 @@
 # T01 零信任工业数据安全引擎 — V2.0-Full 封板总结与阶段二交接手册
 
 > **文档定位**：本文件是项目从阶段一（V1.5.1）跃升至**阶段二 P0 封板（V2.0-Full）**的正式总账，也是**下一会话 AI 的唯一冷启动入口**。阅读本文件 + [MVP_REPORT.md](file:///d:/project/zero_trust/MVP_REPORT.md) + [literature_analysis_matrix.md](file:///d:/project/zero_trust/literature_analysis_matrix.md)，即可在 2 分钟内完整接手代码、实验真源、工程红线与后续演进路线。  
-> **最新封板时间**：2026-12-21（V2.0-Full Colab T4 全量 2,000 人独立确认完成） | **代码基线**：GitHub `git@github.com:rui3394/zero_trust.git` 分支 `main`（V2.0 核心提交 `f8d4bc4` + 收尾文档/合并表修复）；**阶段二 P1 的提交在分支 `p1-cert-r62`（已推送，**未合并** `main`；标签 `p1-r62-review-v2` = 审核意见修订版，v1 = `p1-r62-review-v1`）——三份 notebook 目前 `BRANCH = 'p1-cert-r62'`，合并进 `main` 后改回 `'main'`**  
-> **本地环境**：Windows 10 / i5-11300H (4C8T) / 16 GB RAM / `.venv\Scripts\python.exe`（Python 3.10, pandas 1.5.3, `torch 2.8.0+cpu`, **135/135 单测全过**）｜**本机只跑 pytest + 300 人冒烟，不跑 4,000 人全量（全量是服务器的活，用户已定）**｜**注意：系统盘 C: 仅剩约 15 GB，16 GB 内存吃紧时系统管理的页面文件会涨到 ~19 GB 把 C: 写满——重活严禁并行**  
+> **最新封板时间**：2026-12-21（V2.0-Full Colab T4 全量 2,000 人独立确认完成） | **代码基线**：GitHub `git@github.com:rui3394/zero_trust.git` 分支 `main`（V2.0 核心提交 `f8d4bc4` + 收尾文档/合并表修复）；**阶段二 P1 的提交在分支 `p1-cert-r62`（已推送，**未合并** `main`；标签 `p1-r62-review-v2` = 审核意见修订版，`p1-r62-review-v2.1` = v2 + 裁决 9 的记录与一项只记录、不改行为的统计，v1 = `p1-r62-review-v1`）——三份 notebook 目前 `BRANCH = 'p1-cert-r62'`，合并进 `main` 后改回 `'main'`**  
+> **本地环境**：Windows 10 / i5-11300H (4C8T) / 16 GB RAM / `.venv\Scripts\python.exe`（Python 3.10, pandas 1.5.3, `torch 2.8.0+cpu`, **136/136 单测全过**）｜**本机只跑 pytest + 300 人冒烟，不跑 4,000 人全量（全量是服务器的活，用户已定）**｜**注意：系统盘 C: 仅剩约 15 GB，16 GB 内存吃紧时系统管理的页面文件会涨到 ~19 GB 把 C: 写满——重活严禁并行**  
 > **云端环境**：Google Colab Free **NVIDIA T4 GPU (15 GB VRAM)** / 12.7 GB System RAM / Ubuntu Linux（一键脚本 [notebooks/colab_t4_full_r52.ipynb](file:///d:/project/zero_trust/notebooks/colab_t4_full_r52.ipynb)，Google Drive `MyDrive/zero_trust/` 持久化数据、权重与日志）｜**后续全量实验的目标平台：80 GB RAM + A100 服务器（用户已定，内存不再是约束）**
 
 ---
@@ -41,7 +41,7 @@
 | `scripts/` | `run_etl.py`、`train_and_eval_mvp.py`、`run_baselines_cert.py`（落盘 `test_scores_<baseline>.parquet`）、`run_mvp_demo.py`、`run_phase2_p0_steps.py`、**`download_cert_r62.py`、`compare_metrics.py`（回归门逐键对比）、`significance_cert.py`、`run_seeds_cert.py`、`run_adversarial_cert.py`、`run_sensitivity_cert.py`** |
 | `configs/` | `mvp_local_cpu.yaml`（本地 300 人）、`colab_t4_full.yaml`（Colab 全量 r5.2）、**`mvp_local_r62_cpu.yaml`、`colab_t4_full_r62.yaml`（r6.2 主协议 B）、`colab_t4_full_r62_calendar.yaml`（副协议 A，共用 `data/processed_r62/`）、`sensitivity_grid.yaml`（超参数敏感性网格）**（单测锁定：各配置与封板配置只在路径 / 采样 / 切分 / 输出上不同） |
 | `notebooks/` | `colab_t4_full_r52.ipynb`（V2.0 封板一键脚本）、**`colab_t4_regression_gate_r52.ipynb`（回归门：封板检查点重打分 + 逐键对比）、`colab_t4_full_r62.ipynb`（r6.2 全量：训练评测 + 5 基线 + 显著性 + 可选种子 / 副协议 A / 对抗 / 敏感性 / PEP）** |
-| `tests/` | `test_anti_leakage.py` + `test_pipeline_smoke.py` + **`test_cert_r62_adapter.py`、`test_memory_equivalence.py`、`test_statistics.py`、`test_seeds_driver.py`、`test_adversarial.py`、`test_sensitivity_driver.py`**（共 **135 项单测全通过**） |
+| `tests/` | `test_anti_leakage.py` + `test_pipeline_smoke.py` + **`test_cert_r62_adapter.py`、`test_memory_equivalence.py`、`test_statistics.py`、`test_seeds_driver.py`、`test_adversarial.py`、`test_sensitivity_driver.py`**（共 **136 项单测全通过**） |
 
 ### 2.2 关键文档与归档结果索引
 - **正式实验总报告（已推送 GitHub）**：[MVP_REPORT.md](file:///d:/project/zero_trust/MVP_REPORT.md)（完整记录 V1.0 → V1.5 → V1.5.1 与 Table 1 实测）
@@ -113,7 +113,7 @@
 - **四场景双层 PEP 回放**：Story 1 研发 `c1` 3/3 零阻断；Story 2 ITAdmin 运维 2/2 `ALLOW`、S3 `KCM0466` 7/10 阻断并强踢主管机在途会话；Story 3 员工诱饵 2/2 零阻断、S1 7/14 & S4 9/10 阻断；Story 4a `c2 → c1` 外部标签升级缓存失效 **`0.017 ms`**；Story 4b SPEDIA 5/5 恶意全部 `BLOCK`。
 
 ### 3.6 阶段二 P1 · 路线 A 进展（`CERT r6.2` 准入 + 显著性 / 对抗工具链；2026-12-22，全量实跑前）
-> **当前状态**：v1（标签 `p1-r62-review-v1`）经审核员逐行核查：结论「改完 P0 再上」——4 项 P0、4 项 P1、4 项 P2 与 8 条裁决**已全部落实并有单测覆盖**（标签 `p1-r62-review-v2`；逐条落实清单见 [P1_R62_EXPERIMENT_DESIGN.md](P1_R62_EXPERIMENT_DESIGN.md) 第 12 / 13 节）。**复核通过前不合并 `main`、不做任何全量运行**；复核通过后在服务器上做全量实跑（E7 回归门 → E1 主 PK → 其余）。
+> **当前状态**：v1（标签 `p1-r62-review-v1`）经审核员逐行核查：结论「改完 P0 再上」——4 项 P0、4 项 P1、4 项 P2 与 8 条裁决**已全部落实并有单测覆盖**（标签 `p1-r62-review-v2`；逐条落实清单见 [P1_R62_EXPERIMENT_DESIGN.md](P1_R62_EXPERIMENT_DESIGN.md) 第 12 / 13 节）。复核时审核员对唯一待定的设计选择（slow 的作用范围）裁决「完全赞同，按 v2 保留」（裁决 9，记录在标签 `p1-r62-review-v2.1`）。**复核通过前不合并 `main`、不做任何全量运行**；复核通过后在服务器上做全量实跑（E7 回归门 → E1 主 PK → 其余）。
 > 本节全部为**本地完成并验证**的工程准备；执行顺序见 6.3。用户已定的口径（约束后续，不得擅改）：r6.2 切分 **B 主 + A 副**（B：train 2010-01…05 / val 2010-06…07 / test 2010-08…2011-05——Val 由六周放宽为两个月以对齐 r5.2，2026-12-22 调整；数据核对 2010-06…07 内 keyed 事件 0 条、Test 仍覆盖全部 161 条；调整发生在任何全量运行之前，起因是 300 人开发子集冒烟的 ITAdmin 误拦 0.90% / 工作点 FPR 1.31%，**论文须披露**；调整后的开发子集冒烟未见改善，见下方第 1 条）；**控制面边界：r5.2 与 r6.2 100% 统一为 `logon + device + file + LDAP`（NIST SP 800-207），不接入 `email.csv`（SEG 范畴）/ `http.csv`（SWG 范畴）**；投毒按「选 3」（主曲线按已见测试内鬼本人训练期事件、ρ∈{1,2,5,10}%、同一 ρ 下所有已见内鬼同时注入只训一次、仅动 train；附录全局污染 {1,3,5}%）；种子按「选 2」（`42 / 2025 / 3407` × 两数据集，复用已封板的 r5.2 seed 42，保留零额外训练的用户级配对 bootstrap 95% CI + DeLong，**逐种子记录哪些内鬼落入 unseen 留出集**）。
 
 1. **r6.2 数据准入（本地完成）**
@@ -131,7 +131,7 @@
 6. **新工具链**
    - `eval/statistics.py` + `scripts/significance_cert.py`：逐事件测试分数落盘（`test_scores_t01.parquet` 含融合分、阻断决策与各通道 trust，Table A 全部可离线重算；每个基线一个文件）→ **用户级配对 bootstrap 95% CI**（重采样单元 = **内鬼** `scores["insider"]`，冒用账号下的事件留在内鬼的块里；每方法预排序一次、用户重采样化为行权重的**精确**实现：370 万行 × 6 方法 × 1,000 次约 10 分钟）+ **DeLong 检验**（Sun & Xu 2014，向量化 midrank，**只对 ROC-AUC**）→ `significance.{json,md}`。`p_gap` 是**平局双侧**的符号份额（gap = 0 两侧都计：999 个 0 + 1 个负不再得到 p = 0.002，而是 p = 1）；两个 **Holm-Bonferroni** 族（本表全部 `p_gap` 一族、DeLong 一族），表格同时给 raw 与校正 p，★ 只在 `p_adj < 0.05` 出现。`--exclude-scenario 2` 从**同一份落盘分数**给出剔除 S2（CMP2946）的第二个报告块（双行表）。注意：r6.2 只有 4 名可观测内鬼，用户级区间主要反映「重采样抽到哪几个内鬼」。
    - `scripts/run_seeds_cert.py`：`plan / run / collect`；逐种子独立进程、独立落盘、断点续跑；`--reuse 42=<已完成目录>`（连同分数文件与 `baseline_comparison.json` 一起复用）；`--baselines isolation_forest,isfl_ae` 在该种子自己的冷启动留出集上配对重跑基线——**断点续跑时缺基线的种子会补跑**（含 `--reuse` 的种子）；`collect` 逐种子记录 seen / unseen 内鬼，并给出**配对基线表**（逐种子值 + mean ± std）。
-   - `eval/adversarial.py` + `scripts/run_adversarial_cert.py`：`poison:ρ`（把每个已见测试内鬼 ρ 比例的**本人训练期事件**改成其 keyed 事件的内容——源表 / 动作 / 主机 / 资产 / 外发通道，时间戳不动；载体在训练期内均匀铺开）、`global:ρ`（全体已见用户）、`evade:slow|cover|slow+cover`（keyed 事件改为一天一件、保留各自钟点；周围插入本人 benign 事件作掩护，掩护行是负样本）；所有操作改在 canonical 帧上并经 `prepare_cert` 重算主机归属、因果上下文、M3 序列、U 盘状态与会话风险；每个条件一个隔离 worker：`clean` 与每个投毒条件 T01 + IF + ISFL-AE 在该条件的流上各拟合一次；**`clean` 先跑并把三套模型落盘到 `<root>/clean/`，`evade:*` 只重打分、不重训**（`evade:slow` 每个 keyed 事件留在原日历月内——LDAP 属性是逐月名册事实，跨月会让已离职账号点亮 `GATE_DEPARTED_ACCOUNT_ACTIVE`；`evade:cover` 的掩护行不离开 keyed 事件所在月与测试期）；缺 `clean` 的模型时 `evade:*` 明确拒绝而不是重训；`collect` 出对比表、逐条件模型来源与逐内鬼投毒统计。
+   - `eval/adversarial.py` + `scripts/run_adversarial_cert.py`：`poison:ρ`（把每个已见测试内鬼 ρ 比例的**本人训练期事件**改成其 keyed 事件的内容——源表 / 动作 / 主机 / 资产 / 外发通道，时间戳不动；载体在训练期内均匀铺开）、`global:ρ`（全体已见用户）、`evade:slow|cover|slow+cover`（keyed 事件改为一天一件、保留各自钟点；周围插入本人 benign 事件作掩护，掩护行是负样本）；所有操作改在 canonical 帧上并经 `prepare_cert` 重算主机归属、因果上下文、M3 序列、U 盘状态与会话风险；每个条件一个隔离 worker：`clean` 与每个投毒条件 T01 + IF + ISFL-AE 在该条件的流上各拟合一次；**`clean` 先跑并把三套模型落盘到 `<root>/clean/`，`evade:*` 只重打分、不重训**（`evade:slow` 每个 keyed 事件留在原日历月内——LDAP 属性是逐月名册事实，跨月会让已离职账号点亮 `GATE_DEPARTED_ACCOUNT_ACTIVE`；`evade:cover` 的掩护行不离开 keyed 事件所在月与测试期）；缺 `clean` 的模型时 `evade:*` 明确拒绝而不是重训；`collect` 出对比表、逐条件模型来源与逐内鬼投毒统计。 **审核裁决 9（已确认）**：`evade:slow` 对**全员**生效——每个 keyed 事件留在原自然月，不只约束离职账号（LDAP 月度快照同时决定 role / functional_unit / supervisor / ldap_active，在职账号跨月同样会属性错配）。真实 r6.2 流上算子记录的月内步长：S1 22.35 h、S2 8.43 h、S3 24.00 h、S4 三个月 24.00 / 13.63 / 17.62 h，都远超 U2 的重置窗口 `reset_gap_sec = 4 h`（半衰期 15 min）。**披露**：步长不等于相邻间隔——事件保留各自钟点，钟点回绕让 157 个相邻 keyed 对里仍有 3 对（S1 一对、S2 两对）落在 4 h 窗口内（规避前是 141 对）；`evade_slow` 的记录逐内鬼与合计给出「重置窗口内的相邻对：前 / 后」，`collect` 出一节 `Slow evasion: in-month steps and session linkage`。
    - `scripts/compare_metrics.py`：`--tolerance`、`--count-tolerance`、`--allow-new-keys`、`--ignore <section>`。
    - `scripts/run_sensitivity_cert.py` + `configs/sensitivity_grid.yaml`：超参数敏感性（单因子；基准运行即每个超参的默认行）。**评估期超参**（`fusion.*`、`session_risk.*`、`hard_gates`、`calibration`、`policy`、`m6_joint` 的 `weight` / `corroboration_p`）经 `TrustPipeline.recalibrate` 从**已保存的检查点**在验证集上重校准——整条流只打分一次、**不重训**（`eval_time`）；**训练期超参**（M3 收缩 `kappa`、M5 `tail_start` / `tail_slope`、M6 树数）每点一次独立训练（`fit_time`，断点续跑）。默认配置重校准与原拟合结果逐位相同（单测锁定）；训练期超参放进评估期点会被拒绝。`collect` 出每个超参一张表 + `sensitivity.png`。
 7. **凭据卫生**：HF token 只以环境变量内联传给单条下载命令、未写入任何文件、日志只打印长度；因其在聊天中出现，**下载完成后建议在 HF 设置里轮换 / 吊销**。
@@ -141,7 +141,7 @@
 
 ## 四、给下一个 AI 的 9 条硬约束与踩坑经验（务必遵守！）
 
-1. **防泄露铁律不可破**：绝不在模型特征中引入任何 `eval_*`、`decoy` 字符串特判、作弊关键词（`wikileaks/dropbox/job/keylogging`）或心理表 `psychometric.csv`；每次改代码必须跑通 `.venv\Scripts\python.exe -m pytest tests -q`（**135/135 项**，单独跑，不要与任何重活并行）。
+1. **防泄露铁律不可破**：绝不在模型特征中引入任何 `eval_*`、`decoy` 字符串特判、作弊关键词（`wikileaks/dropbox/job/keylogging`）或心理表 `psychometric.csv`；每次改代码必须跑通 `.venv\Scripts\python.exe -m pytest tests -q`（**136/136 项**，单独跑，不要与任何重活并行）。
 2. **评测主指标绝不能退回只看 ROC-AUC**：在 `0.258%` 极端稀疏下，必须以 **`PR-AUC`、`R@0.1%`、`R@1%`、冷启动 `Unseen FPR`、`ITAdmin` 运维误拦、`BTCE Pre-Exfil`** 为核心优化目标（`ISFL-AE` 已实证 `ROC-AUC 0.9356` 但 `PR 0.1677 / R@0.1% 2.67%` 的高 AUC 幻觉）。
 3. **坚持“客观平衡 + 不打稻草人”**：所有新基线必须获得对等特征与统一 `val 1%` 阈值校准，并坦诚保留对手领先项（如 `ISFL-AE Seen R@1% = 89.87%`、`IF ROC-AUC = 0.9371`）与我方 4 项真实代价（治理先验元数据、算力开销、老员工个性让渡、跨域 20% 无标签重校准）。
 4. **已验证的失败/调参禁区（避免重复踩坑）**：

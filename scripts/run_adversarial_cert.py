@@ -313,6 +313,31 @@ def command_collect(args: argparse.Namespace) -> int:
     lines += ["", "## Model fit per condition", ""]
     for condition in order:
         lines.append(f"- `{condition}`: {results[condition].get('model_fit', FIT_SOURCE['own'])}")
+    slow_lines: list[str] = []
+    for condition in order:
+        slow = results[condition]["manipulation"].get("slow")
+        if not slow:
+            continue
+        pairs = slow.get("pairs_within_session_reset")
+        if pairs is None:  # a result written before the pair counts existed
+            slow_lines.append(f"- `{condition}`: slow evasion (per-insider steps in the result file)")
+            continue
+        steps = "; ".join(
+            f"{user}: " + ", ".join(f"{month} {hours:.1f} h" for month, hours in item.get("spacing_hours_by_month", {}).items())
+            for user, item in slow["insiders"].items()
+        )
+        slow_lines.append(
+            f"- `{condition}`: consecutive keyed-event pairs inside the U2 session reset window "
+            f"({slow.get('session_reset_gap_hours', 0):g} h): {pairs['before']}/{pairs['total']} before -> {pairs['after']}/{pairs['total']} after. "
+            f"In-month steps: {steps}"
+        )
+    if slow_lines:
+        lines += [
+            "", "## Slow evasion: in-month steps and session linkage", "",
+            "The step is the spacing the events are laid out at; the pairs are what the session-risk accumulator sees. "
+            "Each event keeps its own time of day, so a few consecutive pairs can stay inside the reset window (clock wrap-around); they are counted, not forced apart.", "",
+            *slow_lines,
+        ]
     lines += ["", "## Seen test insiders poisoned (per condition)", ""]
     for condition in order:
         record = results[condition]["manipulation"]

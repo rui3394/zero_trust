@@ -134,12 +134,20 @@ def evade_slow(frame: pd.DataFrame, config: dict[str, Any], *, step: str = "1D")
     left, walk the absent streak into its second month and light the departed-account hard gate for
     an evasion that never happened. A month that cannot hold its events a step apart takes the
     largest spacing that fits (never less than a minute).
+
+    The record counts, per insider and in total, the consecutive pairs of keyed events that lie
+    inside the session-risk reset window (`session_risk.reset_gap_sec`) before and after the move -
+    the pairs U2 can still accumulate over. The step is what the spacing is; the pairs are what the
+    accumulator sees: each event keeps its own time of day, so an evening event followed by a
+    morning one can stay closer together than the step (clock wrap-around), and two events that
+    were simultaneous keep their relative clock. The counts are reported, not forced to zero.
     """
     gap = pd.Timedelta(step)
+    reset_ns = int(float(config.get("session_risk", {}).get("reset_gap_sec", 14400.0)) * 1e9)
     keyed = keyed_test_mask(frame, config)
     insider = insider_identity(frame)
     ts = frame["timestamp"]
-    record: dict[str, Any] = {"mode": "slow", "step": step, "insiders": {}}
+    record: dict[str, Any] = {"mode": "slow", "step": step, "insiders": {}, "session_reset_gap_hours": reset_ns / 3.6e12}
     for user in sorted(set(insider[keyed])):
         rows = np.flatnonzero(keyed & (insider == user))
         rows = rows[np.argsort(ts.iloc[rows].to_numpy(), kind="mergesort")]
@@ -171,13 +179,22 @@ def evade_slow(frame: pd.DataFrame, config: dict[str, Any], *, step: str = "1D")
         ):
             raise AssertionError("slow evasion moved a keyed event out of its month or of the test period")
         frame.loc[frame.index[rows], "timestamp"] = pd.to_datetime(moved)
+        gaps_before, gaps_after = np.diff(times.asi8), np.diff(moved)  # both in the original time order; `moved` is monotone
         entry.update(
             span_hours_before=float((times[-1] - times[0]) / pd.Timedelta(hours=1)),
             span_hours_after=float((moved[-1] - moved[0]) / 3.6e12),
             spacing_hours=max(spacings.values()) if spacings else 0.0,
             spacing_hours_by_month=spacings,
+            consecutive_pairs=int(len(gaps_before)),
+            pairs_within_session_reset_before=int((gaps_before <= reset_ns).sum()),
+            pairs_within_session_reset_after=int((gaps_after <= reset_ns).sum()),
         )
         record["insiders"][user] = entry
+    record["pairs_within_session_reset"] = {
+        "total": int(sum(item["consecutive_pairs"] for item in record["insiders"].values())),
+        "before": int(sum(item["pairs_within_session_reset_before"] for item in record["insiders"].values())),
+        "after": int(sum(item["pairs_within_session_reset_after"] for item in record["insiders"].values())),
+    }
     return record
 
 
