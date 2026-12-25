@@ -28,9 +28,14 @@ from zt_engine.data.splits import (
 from zt_engine.engine.fusion import (
     DEFAULT_CORROBORATED_CHANNELS,
     DEFAULT_CORROBORATION_P_THRESHOLD,
+    DEFAULT_TAIL_POOL_CORROB_SCALE,
+    DEFAULT_TAIL_POOL_ETA_MIN,
+    DEFAULT_TAIL_POOL_Q,
+    DEFAULT_TAIL_POOL_TAU0,
     DEFAULT_WEIGHTS,
     EXTENDED_MODEL_ORDER,
     MODEL_ORDER,
+    PROBABILITY_FLOOR,
     TailRiskFusion,
     _mean_fuse,
     fuse_frame_scores,
@@ -47,6 +52,7 @@ from zt_engine.engine.gates import (
 from zt_engine.engine.mock_pep import DecisionAction
 from zt_engine.engine.policy_sazt import SAZTPolicyEngine
 from zt_engine.engine.session_risk import SessionRiskAccumulator
+from zt_engine.etl.cert_adapter import strip_canary_metadata
 from zt_engine.eval.metrics import (
     calibrate_threshold,
     compute_industrial_false_block_rates,
@@ -179,12 +185,19 @@ def prepare_cert(df: pd.DataFrame, config: dict[str, Any], *, topology_source: p
     """
     split_cfg = config["split"]
     seed = int(config["project"].get("seed", 42))
+    use_canary_metadata = bool(
+        config.get("context", {}).get(
+            "use_canary_metadata", config.get("raw_data", {}).get("use_canary_metadata", True)
+        )
+    )
     set_purge_train_malicious(bool(config.get("training", {}).get("purge_train_malicious", False)))
     test_end = pd.Timestamp(split_cfg["test"][1]) + pd.Timedelta(days=1)
     dropped = int((df["timestamp"] >= test_end).sum())
     if dropped:  # keep the caller's frame when nothing is cut: no copy of the largest frame of the run
         df = df[df["timestamp"] < test_end]
     df = df.reset_index(drop=True)
+    if not use_canary_metadata:
+        df = strip_canary_metadata(df)
     full = df if topology_source is None else topology_source[topology_source["timestamp"] < test_end].reset_index(drop=True)
 
     unseen = held_out_users(df, config)
@@ -197,6 +210,7 @@ def prepare_cert(df: pd.DataFrame, config: dict[str, Any], *, topology_source: p
     artifacts["fit_scope"] = "subset_train" if topology_source is None else "full_train_stream"
     artifacts["fit_users"] = int(train_full["subject_id"].nunique())
     artifacts["fit_rows"] = int(len(train_full))
+    artifacts["use_canary_metadata"] = use_canary_metadata
     del train_full
     memory_probe("prepare: train-only artifacts fitted")
 
@@ -240,17 +254,10 @@ class TrustPipeline:
         self.seed = int(config["project"].get("seed", 42))
         model_cfg = config.get("models", {})
         m3_cfg, m5_cfg, m6_cfg = model_cfg.get("m3_behavior", {}), model_cfg.get("m5_context", {}), model_cfg.get("m6_joint", {})
+        self.m3_enabled = bool(m3_cfg.get("enabled", True))
         self.models: dict[str, Any] = {
             "m1_identity": IdentityTrustModel(),
             "m2_device": DeviceTrustModel(),
-            "m3_behavior": BehaviorTrustModel(
-                causal_only=bool(m3_cfg.get("causal_only", True)),
-                allow_cheat_words=bool(m3_cfg.get("allow_cheat_words", False)),
-                window_size=int(m3_cfg.get("window_size", 50)),
-                hidden_dim=int(m3_cfg.get("hidden_dim", 32)),
-                device=str(config["project"].get("device", "auto")),
-                bayesian_shrinkage=m3_cfg.get("bayesian_shrinkage"),
-            ),
             "m4_permission": PermissionMatchModel(),
             "m5_context": ContextTrustModel(
                 seed=self.seed,
@@ -260,7 +267,17 @@ class TrustPipeline:
                 tail_slope=float(m5_cfg.get("tail_slope", IF_TAIL_SLOPE)),
             ),
         }
-        # Second-order joint channel: off (`enabled: false`) restores the exact five-channel system.
+        if self.m3_enabled:
+            self.models["m3_behavior"] = BehaviorTrustModel(
+                causal_only=bool(m3_cfg.get("causal_only", True)),
+                allow_cheat_words=bool(m3_cfg.get("allow_cheat_words", False)),
+                window_size=int(m3_cfg.get("window_size", 50)),
+                hidden_dim=int(m3_cfg.get("hidden_dim", 32)),
+                device=str(config["project"].get("device", "auto")),
+                bayesian_shrinkage=m3_cfg.get("bayesian_shrinkage"),
+                backbone=str(m3_cfg.get("backbone", "dual_gcn_gru")),
+            )
+        # Second-order joint channel: off (`enabled: false`) restores the five-channel system.
         self.m6_enabled = bool(m6_cfg.get("enabled", True))
         if self.m6_enabled:
             self.models["m6_joint"] = JointIsolationModel(
@@ -272,7 +289,8 @@ class TrustPipeline:
                 max_samples=int(m6_cfg.get("max_samples", M6_DEFAULT_MAX_SAMPLES)),
                 state_grid=float(m6_cfg.get("state_grid", STATE_GRID)),
             )
-        self.active_models: tuple[str, ...] = EXTENDED_MODEL_ORDER if self.m6_enabled else MODEL_ORDER
+        base_models = tuple(m for m in MODEL_ORDER if m != "m3_behavior" or self.m3_enabled)
+        self.active_models: tuple[str, ...] = base_models + (("m6_joint",) if self.m6_enabled else ())
         self.trust_columns = tuple(f"trust_{m.split('_')[0]}" for m in self.active_models)
         self.conf_columns = tuple(f"conf_{m.split('_')[0]}" for m in self.active_models)
         training = config.get("training", {})
@@ -289,19 +307,26 @@ class TrustPipeline:
         self.gate_val_rates: dict[str, float] = {}
         self.thresholds: dict[str, float] = {}
         fusion_cfg = config.get("fusion", {})
+        fusion_weights = {**DEFAULT_WEIGHTS, **{str(k): float(v) for k, v in (fusion_cfg.get("weights") or {}).items()}}
+        if self.m6_enabled and "m6_joint" not in (fusion_cfg.get("weights") or {}):
+            fusion_weights["m6_joint"] = float(m6_cfg.get("weight", DEFAULT_WEIGHTS["m6_joint"]))
         self._fusion_kwargs: dict[str, Any] = {
             "tail_mass": float(fusion_cfg.get("tail_mass", 0.01)),
             "salience_beta": float(fusion_cfg.get("salience_beta", 0.5)),
             "fixed_mode": fusion_cfg.get("mode"),
             "seed": self.seed,
             "names": self.active_models,
+            "weights": fusion_weights,
             "corroborated_channels": tuple(fusion_cfg.get("corroborated_channels", DEFAULT_CORROBORATED_CHANNELS)),
             "corroboration_p_threshold": float(
                 fusion_cfg.get("corroboration_p", m6_cfg.get("corroboration_p", DEFAULT_CORROBORATION_P_THRESHOLD))
             ),
+            "tail_pool_tau0": float(fusion_cfg.get("tail_pool_tau0", DEFAULT_TAIL_POOL_TAU0)),
+            "tail_pool_q": float(fusion_cfg.get("tail_pool_q", DEFAULT_TAIL_POOL_Q)),
+            "tail_pool_eta_min": float(fusion_cfg.get("tail_pool_eta_min", DEFAULT_TAIL_POOL_ETA_MIN)),
+            "tail_pool_corrob_scale": float(fusion_cfg.get("tail_pool_corrob_scale", DEFAULT_TAIL_POOL_CORROB_SCALE)),
+            "tail_pool_pmin": float(fusion_cfg.get("tail_pool_pmin", PROBABILITY_FLOOR)),
         }
-        if self.m6_enabled:
-            self._fusion_kwargs["weights"] = {"m6_joint": float(m6_cfg.get("weight", DEFAULT_WEIGHTS["m6_joint"]))}
         self.fusion = TailRiskFusion(**self._fusion_kwargs)
         sess_cfg = config.get("session_risk", {})
         self.session_risk = SessionRiskAccumulator(
@@ -329,24 +354,24 @@ class TrustPipeline:
         # Strictly the train partition: with the non-causal ablation switch a window spanning the
         # 10/31-11/01 boundary would otherwise pull validation steps into the training loss.
         train = prepared.splits.train  # read positionally by M3 / M6: no copy of the partition
-        m3 = self.models["m3_behavior"]
-        m3.fit(
-            M3TrainData(
-                df=train,
-                loss_mask=prepared.loss_mask[prepared.splits.train.index.to_numpy()] if self.purge_train_malicious
-                else np.ones(len(train), dtype=bool),
-            ),
-            epochs=int(m3_cfg.get("epochs", 5)),
-            batch_size=int(m3_cfg.get("batch_size", 128)),
-            lr=float(m3_cfg.get("lr", 1e-3)),
-            seed=self.seed,
-            steps_per_epoch=int(m3_cfg.get("steps_per_epoch", 60)),
-            samples_per_epoch=m3_cfg.get("samples_per_epoch"),
-        )
+        m3 = self.models.get("m3_behavior")
+        if self.m3_enabled and m3 is not None:
+            m3.fit(
+                M3TrainData(
+                    df=train,
+                    loss_mask=prepared.loss_mask[prepared.splits.train.index.to_numpy()] if self.purge_train_malicious
+                    else np.ones(len(train), dtype=bool),
+                ),
+                epochs=int(m3_cfg.get("epochs", 5)),
+                batch_size=int(m3_cfg.get("batch_size", 128)),
+                lr=float(m3_cfg.get("lr", 1e-3)),
+                seed=self.seed,
+                steps_per_epoch=int(m3_cfg.get("steps_per_epoch", 60)),
+                samples_per_epoch=m3_cfg.get("samples_per_epoch"),
+            )
         if self.m6_enabled:
-            # The joint channel learns from M3's strictly causal train states: same train frame,
-            # so this is a cache hit (no second pass over the train partition).
-            train_states = m3.score_frame(train).extras["state_vec"]
+            # The joint channel learns from M3's strictly causal train states (or pure tabular when M3 is disabled).
+            train_states = m3.score_frame(train).extras["state_vec"] if (self.m3_enabled and m3 is not None) else None
             self.models["m6_joint"].fit(train, state_vec=train_states)
             del train_states
         memory_probe("fit: M1-M5 + M3 + M6 fitted on train")
@@ -355,8 +380,9 @@ class TrustPipeline:
         memory_probe("fit: full stream scored")
         self._calibrate(val_scored)
         # Release cached training frame/arrays once fit + reference calibration have completed.
-        m3._fitted_frame = None
-        m3._fitted_cache = None
+        if m3 is not None:
+            m3._fitted_frame = None
+            m3._fitted_cache = None
         gc.collect()
         memory_probe("fit: calibrated, M3 train cache released")
         self.fit_seconds = time.perf_counter() - started
@@ -451,8 +477,10 @@ class TrustPipeline:
 
         out = {}
         for name, col in zip(MODEL_ORDER, TRUST_COLUMNS):
+            if col not in scored:
+                continue
             extras: dict[str, Any] = {}
-            if name == "m3_behavior":
+            if name == "m3_behavior" and "m3_nll_ratio" in scored:
                 extras["nll_ratio"] = scored["m3_nll_ratio"].to_numpy()
             elif name == "m2_device" and "gate_m2_usb_surge" in scored:
                 extras["extreme_usb_surge"] = scored["gate_m2_usb_surge"].to_numpy(dtype=bool)
@@ -504,8 +532,9 @@ class TrustPipeline:
         for name in self.active_models:
             short = name.split("_")[0]
             if name == "m6_joint":
-                # Second-order channel: reads M3's strictly causal state of these very rows.
-                scores = self.models[name].score_frame(df, {"state_vec": frame_scores["m3_behavior"].extras["state_vec"]})
+                # Second-order channel: reads M3's strictly causal state of these very rows (or None if M3 is off).
+                m3_state = frame_scores["m3_behavior"].extras["state_vec"] if "m3_behavior" in frame_scores else None
+                scores = self.models[name].score_frame(df, {"state_vec": m3_state})
             else:
                 scores = self.models[name].score_frame(df)
             frame_scores[name] = scores
@@ -615,9 +644,11 @@ class TrustPipeline:
         frame_scores = {
             name: self.models[name].score_frame(row) for name in self.active_models if name not in ("m3_behavior", "m6_joint")
         }
-        frame_scores["m3_behavior"] = self.models["m3_behavior"].score_frame(row, {"history": history})
+        if self.m3_enabled and "m3_behavior" in self.models:
+            frame_scores["m3_behavior"] = self.models["m3_behavior"].score_frame(row, {"history": history})
         if self.m6_enabled:
-            frame_scores["m6_joint"] = self.models["m6_joint"].score_frame(row, {"state_vec": frame_scores["m3_behavior"].extras["state_vec"]})
+            m3_state = frame_scores["m3_behavior"].extras["state_vec"] if "m3_behavior" in frame_scores else None
+            frame_scores["m6_joint"] = self.models["m6_joint"].score_frame(row, {"state_vec": m3_state})
         gates = compute_hard_gates(row, frame_scores, enabled=self.enabled_gates)
         gate_flags = {name: bool(frame_scores[name].hard_gate[0]) for name in self.active_models}
         fused_result = fuse_model_scores(
@@ -643,15 +674,19 @@ class TrustPipeline:
         Path(path).parent.mkdir(parents=True, exist_ok=True)
         cache, self._ctx_scored = self._ctx_scored, None
         ctx_frame, self._ctx_frame = self._ctx_frame, None
-        m3 = self.models["m3_behavior"]
+        m3 = self.models.get("m3_behavior")
         # M3's fitted-frame cache (per-event NLL / state vectors) is rebuilt on demand, never stored.
-        fitted_frame, m3._fitted_frame = m3._fitted_frame, None
-        fitted_cache, m3._fitted_cache = m3._fitted_cache, None
+        fitted_frame = m3._fitted_frame if m3 is not None else None
+        fitted_cache = m3._fitted_cache if m3 is not None else None
+        if m3 is not None:
+            m3._fitted_frame = None
+            m3._fitted_cache = None
         try:
             torch.save(self, Path(path))
         finally:
             self._ctx_scored, self._ctx_frame = cache, ctx_frame
-            m3._fitted_frame, m3._fitted_cache = fitted_frame, fitted_cache
+            if m3 is not None:
+                m3._fitted_frame, m3._fitted_cache = fitted_frame, fitted_cache
 
     @classmethod
     def load(cls, path: str | Path) -> TrustPipeline:
@@ -659,8 +694,11 @@ class TrustPipeline:
         pipe = torch.load(Path(path), map_location=map_location, weights_only=False)
         pipe._ctx_scored = None
         pipe._ctx_frame = None
-        m3 = pipe.models["m3_behavior"]
-        m3._fitted_cache = None
+        m3 = pipe.models.get("m3_behavior")
+        if m3 is not None:
+            m3._fitted_cache = None
+        if not hasattr(pipe, "m3_enabled"):
+            pipe.m3_enabled = "m3_behavior" in pipe.models
         if not hasattr(pipe, "active_models"):  # a checkpoint from before the joint channel existed
             pipe.m6_enabled, pipe.active_models = False, MODEL_ORDER
             pipe.trust_columns, pipe.conf_columns = TRUST_COLUMNS, CONF_COLUMNS
@@ -669,7 +707,7 @@ class TrustPipeline:
                 "tail_mass": pipe.fusion.tail_mass, "salience_beta": pipe.fusion.salience_beta, "fixed_mode": pipe.fusion.fixed_mode,
                 "seed": pipe.seed, "names": MODEL_ORDER, "corroborated_channels": (), "corroboration_p_threshold": pipe.fusion.corroboration_p_threshold,
             }
-        if m3.net is not None:
+        if m3 is not None and m3.net is not None:
             m3.device = next(m3.net.parameters()).device
         return pipe
 
@@ -785,12 +823,64 @@ def evaluate_cert(
         "Fusion_SessionAcc": _compact(compute_low_fpr_metrics(y_test, 1.0 - test_scored["trust_session"].to_numpy())),
         "Full_System": _compact(compute_low_fpr_metrics(y_test, test_scored["risk_rank"].to_numpy())),
     }
+    # Explicit RCAD-ML (pure learning layer, zero hard gates) vs RCAD-Full (+ auto-admitted hard gates).
+    target_fpr = float(pipe.config.get("calibration", {}).get("target_val_fpr", 0.01))
+    val_scored_full = pipe.score(splits.val, reuse_ctx=True)
+    val_ben = labeled_benign_mask(val_scored_full)
+    val_ml_risk = 1.0 - val_scored_full["trust_session"].to_numpy(dtype=np.float64)
+    thresh_ml = calibrate_threshold(val_ml_risk[val_ben], target_fpr)
+    test_ml_risk = 1.0 - test_scored["trust_session"].to_numpy(dtype=np.float64)
+    blocked_ml = test_ml_risk >= thresh_ml
+    keys_ml = ["eval_scenario_id", "eval_is_malicious_event", "subject_id", "timestamp"]
+    if "eval_insider_id" in test_scored:
+        keys_ml.append("eval_insider_id")
+    scored_ml = pd.DataFrame({k: test_scored[k].to_numpy() for k in keys_ml})
+    scored_ml["decision"] = pd.Series(
+        [DecisionAction.BLOCK if b else DecisionAction.ALLOW for b in blocked_ml], dtype=object
+    )
+
+    def _ml_slice(mask: np.ndarray | None) -> dict[str, Any]:
+        y_s = y_test if mask is None else y_test[mask]
+        r_s = test_ml_risk if mask is None else test_ml_risk[mask]
+        b_s = blocked_ml if mask is None else blocked_ml[mask]
+        return {
+            **compute_low_fpr_metrics(y_s, r_s),
+            "blocked_at_operating_point": operating_point_metrics(y_s, b_s.astype(float), 0.5),
+        }
+
+    result["rcad_ml_vs_full"] = {
+        "rcad_ml": {
+            "threshold_at_val_fpr": float(thresh_ml),
+            "test": _ml_slice(None),
+            "test_seen_users": _ml_slice(seen),
+            "test_unseen_users_cold_start": _ml_slice(~seen),
+            "test_false_block_rates": compute_industrial_false_block_rates(test_scored, blocked_ml),
+            "per_scenario": per_scenario_recall(scored_ml),
+            "pre_exfiltration_lead_time": compute_pre_exfil_lead_time(test_scored, blocked_ml),
+        },
+        "rcad_full": {
+            "threshold_at_val_fpr": float(thresholds["block"]),
+            "enabled_gates": list(pipe.enabled_gates),
+            "test": result["test"]["malicious_event"],
+            "test_seen_users": result["test_seen_users"]["malicious_event"],
+            "test_unseen_users_cold_start": result["test_unseen_users_cold_start"]["malicious_event"],
+            "test_false_block_rates": result["test_false_block_rates"],
+            "per_scenario": result["per_scenario"],
+            "pre_exfiltration_lead_time": result["pre_exfiltration_lead_time"],
+        },
+    }
+    # True Day-1 Onboarding Cold-Start slice (zero pre-test M3 state, session, window, or host-claim cache).
+    result["test_day1_onboarding_cold_start"] = evaluate_day1_cold_start(pipe, prepared)
     result["fit_seconds"] = pipe.fit_seconds
-    result["m3_train_log"] = pipe.models["m3_behavior"].train_log
+    result["m3_train_log"] = pipe.models["m3_behavior"].train_log if "m3_behavior" in pipe.models else []
+    result["m3_backbone"] = getattr(pipe.models.get("m3_behavior"), "backbone", "disabled")
+    result["m3_shrinkage_mode"] = (
+        pipe.models["m3_behavior"].shrinkage.get("mode") if "m3_behavior" in pipe.models else "disabled"
+    )
     if not keep_test_scores:
         return result
     scores: dict[str, np.ndarray] = {"risk_rank": test_scored["risk_rank"].to_numpy(), "blocked": blocked_guarded}
-    scores.update({name: test_scored[col].to_numpy() for name, col in zip(MODEL_ORDER, TRUST_COLUMNS)})
+    scores.update({name: test_scored[col].to_numpy() for name, col in zip(MODEL_ORDER, TRUST_COLUMNS) if col in test_scored})
     scores.update(
         m6_joint=test_scored["trust_m6"].to_numpy() if "trust_m6" in test_scored else None,
         trust_ungated=test_scored["trust_ungated"].to_numpy(),
@@ -798,6 +888,50 @@ def evaluate_cert(
         hard_gated=test_scored["hard_gated"].to_numpy(dtype=bool),
     )
     return result, test_score_frame(test_scored, {k: v for k, v in scores.items() if v is not None})
+
+
+def evaluate_day1_cold_start(pipe: TrustPipeline, prepared: PreparedData) -> dict[str, Any] | None:
+    """True Day-1 Onboarding Cold-Start evaluation on held-out unseen users.
+
+    Clears all pre-test history of held-out unseen users prior to `test_start` before recomputing
+    causal context (`host_class`, trailing USB/cross-host windows, session state, and M3 hidden
+    state all start fresh on Day 1 while preserving seen users' host history and train-fitted maps).
+    Reports overall test performance plus onboarding Week-1 (`first_7d`) and Month-1 (`first_30d`).
+    """
+    splits = prepared.splits
+    unseen = splits.unseen_users
+    if not unseen or splits.unseen_users_test.empty:
+        return None
+    test_start = splits.test["timestamp"].min()
+    ctx = prepared.ctx
+    unseen_test = splits.unseen_users_test
+    touched_hosts = set(unseen_test["host_id"].astype(str))
+    is_unseen_ctx = ctx["subject_id"].isin(unseen).to_numpy()
+    keep = ctx["host_id"].astype(str).isin(touched_hosts).to_numpy() & (
+        (~is_unseen_ctx) | (ctx["timestamp"].to_numpy() >= np.datetime64(test_start))
+    )
+    sub = ctx.loc[keep].drop(columns=[c for c in CONTEXT_COLUMNS if c != "cross_domain_flag"], errors="ignore").copy()
+    sub["cross_domain_flag"] = False
+    sub_ctx = apply_train_fitted_context(sub, prepared.artifacts["owner_pc_map"], baseline_stats=prepared.artifacts)
+    day1_mask = sub_ctx["subject_id"].isin(unseen).to_numpy() & (
+        sub_ctx["timestamp"].to_numpy() >= np.datetime64(test_start)
+    )
+    day1_df = sub_ctx.loc[day1_mask].reset_index(drop=True)
+    if day1_df.empty:
+        return None
+    # `reuse_ctx=False` forces fresh M3 hidden state (`depth = 0`) and fresh session accumulator.
+    day1_scored = pipe.score(day1_df, reuse_ctx=False)
+    first_ts = day1_scored.groupby("subject_id", observed=True)["timestamp"].transform("min")
+    age_days = (day1_scored["timestamp"] - first_ts).dt.total_seconds().to_numpy() / 86400.0
+    mask_7d = age_days <= 7.0
+    mask_30d = age_days <= 30.0
+    return {
+        "note": "True Day-1 Onboarding: pre-test history of unseen users removed; M3 state, session risk, "
+                "sliding windows, and host ownership claims start from zero at test start.",
+        "overall": evaluate_split(day1_scored, pipe.thresholds),
+        "first_7d": evaluate_split(day1_scored, pipe.thresholds, rows=mask_7d) if mask_7d.any() else None,
+        "first_30d": evaluate_split(day1_scored, pipe.thresholds, rows=mask_30d) if mask_30d.any() else None,
+    }
 
 
 ABLATION_KEYS = (
@@ -813,7 +947,7 @@ def _compact(metrics: dict[str, Any]) -> dict[str, Any]:
 def module_ablation(scored: pd.DataFrame) -> dict[str, Any]:
     """Table A: each decoupled model alone, the fusion without gates, the gates alone, the full system."""
     y = scored["eval_is_malicious_event"].to_numpy(dtype=bool)
-    systems = {name: 1.0 - scored[col].to_numpy() for name, col in zip(MODEL_ORDER, TRUST_COLUMNS)}
+    systems = {name: 1.0 - scored[col].to_numpy() for name, col in zip(MODEL_ORDER, TRUST_COLUMNS) if col in scored}
     if "trust_m6" in scored:  # the second-order joint channel exists only in a six-channel scored frame
         systems["m6_joint"] = 1.0 - scored["trust_m6"].to_numpy()
     systems["Fusion_noGate"] = 1.0 - scored["trust_ungated"].to_numpy()
@@ -847,7 +981,7 @@ def spedia_without_m2(scored: pd.DataFrame, enabled_gates: tuple[str, ...], fusi
     gated = compute_hard_gates(
         scored, frame_scores, enabled=tuple(g for g in enabled_gates if g not in (GATE_CRITICAL_DEVICE, GATE_EXTREME_USB_SURGE))
     ).mask
-    names = [name for name in MODEL_ORDER if name != "m2_device"]
+    names = [name for name in MODEL_ORDER if name != "m2_device" and f"trust_{name.split('_')[0]}" in scored]
     trust = TrustPipeline._model_matrix(scored, tuple(f"trust_{n.split('_')[0]}" for n in names))
     conf = TrustPipeline._model_matrix(scored, tuple(f"conf_{n.split('_')[0]}" for n in names))
     fitted = fusion is not None and fusion.is_fitted
@@ -858,7 +992,7 @@ def spedia_without_m2(scored: pd.DataFrame, enabled_gates: tuple[str, ...], fusi
     risks = {
         "without_m2": np.where(gated, 1.0 + (1.0 - ungated), 1.0 - fused),
         "full_m1_to_m5": scored["risk_rank"].to_numpy(),
-        "m3_alone": 1.0 - scored["trust_m3"].to_numpy(),
+        "m3_alone": 1.0 - scored["trust_m3"].to_numpy() if "trust_m3" in scored else 1.0 - ungated,
     }
     sim = scored["eval_is_simulation"].to_numpy(dtype=bool)
     attacker = scored["eval_is_attacker_host"].to_numpy(dtype=bool)
@@ -1065,61 +1199,104 @@ def online_consistency(verdicts: dict[Any, dict[str, Any]], batch: pd.DataFrame)
 
 
 def measure_latency(
-    pipe: TrustPipeline, prepared: PreparedData, *, n_samples: int = 200, seed: int = 0, subjects: int = 24
-) -> dict[str, float]:
-    """Online single-request latency (5 models + hard gates + fusion + policy + Mock PEP) in ms.
+    pipe: TrustPipeline,
+    prepared: PreparedData,
+    *,
+    n_samples: int = 200,
+    seed: int = 0,
+    subjects: int = 24,
+    include_context_update: bool = True,
+    single_thread: bool = False,
+) -> dict[str, Any]:
+    """Online single-request latency (models + hard gates + fusion + policy + Mock PEP + optional E2E context update) in ms.
 
     Every event of the sampled subjects is fed to the online scorer in chronological order, so the
     incremental M3 state is exactly what a live deployment would hold; only the sampled test
-    events are timed (wall clock and process CPU time). The same pass reports how far the online
-    path is from the batch scores.
+    events are timed (wall clock and process CPU time). When `include_context_update=True`, also
+    times `IncrementalContextUpdater.update` + `OnlineScorer.submit` + `pep.enforce` end-to-end.
     """
     from zt_engine.engine.mock_pep import MockDualLayerPEP, PEPMode
-    from zt_engine.online import OnlineScorer
+    from zt_engine.online import IncrementalContextUpdater, OnlineScorer
 
-    # Chronological with a fresh RangeIndex (prepare_cert). The test rows are addressed by their
-    # positions and the per-subject streams by categorical codes: neither needs a copy of them.
-    ctx = prepared.ctx
-    rng = np.random.RandomState(seed)
-    test_positions = prepared.splits.test.index.to_numpy()
-    chosen = rng.permutation(sorted(set(prepared.splits.test["subject_id"].astype(str))))[:subjects]
-    subject_codes, subject_labels = pd.factorize(ctx["subject_id"])
-    subject_codes = np.asarray(subject_codes)
-    label_code = {str(label): code for code, label in enumerate(subject_labels)}
-    scorer, pep = OnlineScorer(pipe), MockDualLayerPEP(PEPMode.MODE2_DUAL_LAYER)
-    timed, cpu_timed, online = [], [], {}
-    for subject in chosen:
-        stream = ctx[subject_codes == label_code[str(subject)]]
-        candidates = stream.index[stream.index.isin(test_positions)].to_numpy()
-        picks = set(rng.choice(candidates, size=min(max(n_samples // max(len(chosen), 1), 1), len(candidates)), replace=False))
-        for label, row in stream.iterrows():
-            started, cpu_started = time.perf_counter(), time.process_time()
-            verdict = scorer.submit(row)
-            if label in picks:
-                pep.enforce(subject, str(row["asset_id"]), verdict["action"], asset_sensitivity=int(row["asset_sensitivity"]))
-                timed.append((time.perf_counter() - started) * 1000.0)
-                cpu_timed.append((time.process_time() - cpu_started) * 1000.0)
-                online[label] = verdict
-    ms = np.array(timed)
-    # The batch scores of the sampled events only: the whole test split is not copied for 200 rows.
-    labels = np.fromiter(online, dtype=np.int64)
-    batch = pipe._score_context().loc[labels].copy()
-    batch["decision"] = pipe.decide(batch)
-    return {
-        "single_request_mean_ms": float(ms.mean()),
-        "single_request_p50_ms": float(np.percentile(ms, 50)),
-        "single_request_p95_ms": float(np.percentile(ms, 95)),
-        "single_request_max_ms": float(ms.max()),
-        # Process CPU time of the same requests (all threads). Unlike the wall clock it excludes the
-        # waits while another process owns the core; Windows accounts it in 15.6 ms ticks, so only
-        # the mean is meaningful.
-        "single_request_cpu_mean_ms": float(np.mean(cpu_timed)),
-        "single_request_cpu_p95_ms": float(np.percentile(cpu_timed, 95)),
-        "single_request_samples": int(len(ms)),
-        "consistency_online_vs_batch": online_consistency(online, batch),
-        "note": "Online path: incremental per-subject M3 state, no DataFrame on the hot path; "
-                "every event of the sampled subjects is replayed in order, only test events are timed.",
-    }
+    prev_threads = torch.get_num_threads()
+    if single_thread:
+        torch.set_num_threads(1)
+    try:
+        ctx = prepared.ctx
+        rng = np.random.RandomState(seed)
+        test_positions = prepared.splits.test.index.to_numpy()
+        chosen = rng.permutation(sorted(set(prepared.splits.test["subject_id"].astype(str))))[:subjects]
+        subject_codes, subject_labels = pd.factorize(ctx["subject_id"])
+        subject_codes = np.asarray(subject_codes)
+        label_code = {str(label): code for code, label in enumerate(subject_labels)}
+        scorer, pep = OnlineScorer(pipe), MockDualLayerPEP(PEPMode.MODE2_DUAL_LAYER)
+        ctx_updater = (
+            IncrementalContextUpdater(
+                owner_pc_map=prepared.artifacts.get("owner_pc_map"),
+                host_domain_map=prepared.artifacts.get("host_domain_map"),
+                tree_depth=prepared.artifacts.get("tree_depth"),
+            )
+            if include_context_update
+            else None
+        )
+        timed, cpu_timed, ctx_timed, e2e_timed, online = [], [], [], [], {}
+        for subject in chosen:
+            stream = ctx[subject_codes == label_code[str(subject)]]
+            candidates = stream.index[stream.index.isin(test_positions)].to_numpy()
+            picks = set(rng.choice(candidates, size=min(max(n_samples // max(len(chosen), 1), 1), len(candidates)), replace=False))
+            for label, row in stream.iterrows():
+                row_dict = row.to_dict()
+                if ctx_updater is not None:
+                    t_ctx0 = time.perf_counter()
+                    ctx_updater.update(row_dict)
+                    dt_ctx = (time.perf_counter() - t_ctx0) * 1000.0
+                else:
+                    dt_ctx = 0.0
+                started, cpu_started = time.perf_counter(), time.process_time()
+                verdict = scorer.submit(row_dict)
+                if label in picks:
+                    pep.enforce(subject, str(row_dict["asset_id"]), verdict["action"], asset_sensitivity=int(row_dict["asset_sensitivity"]))
+                    dt_scorer = (time.perf_counter() - started) * 1000.0
+                    timed.append(dt_scorer)
+                    cpu_timed.append((time.process_time() - cpu_started) * 1000.0)
+                    if ctx_updater is not None:
+                        ctx_timed.append(dt_ctx)
+                        e2e_timed.append(dt_ctx + dt_scorer)
+                    online[label] = verdict
+        ms = np.array(timed)
+        labels = np.fromiter(online, dtype=np.int64)
+        batch = pipe._score_context().loc[labels].copy()
+        batch["decision"] = pipe.decide(batch)
+        out: dict[str, Any] = {
+            "single_request_mean_ms": float(ms.mean()),
+            "single_request_p50_ms": float(np.percentile(ms, 50)),
+            "single_request_p95_ms": float(np.percentile(ms, 95)),
+            "single_request_max_ms": float(ms.max()),
+            "single_request_cpu_mean_ms": float(np.mean(cpu_timed)),
+            "single_request_cpu_p95_ms": float(np.percentile(cpu_timed, 95)),
+            "single_request_samples": int(len(ms)),
+            "torch_threads_measured": int(torch.get_num_threads()),
+            "consistency_online_vs_batch": online_consistency(online, batch),
+            "note": "Online path: incremental per-subject M3 state, no DataFrame on the hot path; "
+                    "every event of the sampled subjects is replayed in order, only test events are timed.",
+        }
+        if ctx_updater is not None and e2e_timed:
+            ctx_arr = np.array(ctx_timed)
+            e2e_arr = np.array(e2e_timed)
+            out.update(
+                {
+                    "e2e_context_update_mean_ms": float(ctx_arr.mean()),
+                    "e2e_context_update_p95_ms": float(np.percentile(ctx_arr, 95)),
+                    "e2e_single_request_mean_ms": float(e2e_arr.mean()),
+                    "e2e_single_request_p50_ms": float(np.percentile(e2e_arr, 50)),
+                    "e2e_single_request_p95_ms": float(np.percentile(e2e_arr, 95)),
+                    "e2e_single_request_max_ms": float(e2e_arr.max()),
+                }
+            )
+        return out
+    finally:
+        if single_thread:
+            torch.set_num_threads(prev_threads)
 
 
 def ckpt_dir_check(base: Path, config: dict[str, Any]) -> Path:
@@ -1174,7 +1351,8 @@ def run_mvp(
         print(f"[run_mvp] Fitting M1..M5{' + M6 joint' if six else ''} + val calibration (device={config['project'].get('device', 'auto')}, purge={primary_purge}) ...", flush=True)
         pipe = TrustPipeline(config).fit(prepared)
         pipe.save(ckpt_path)
-    print(f"[run_mvp] Primary model ready (fit_seconds={pipe.fit_seconds:.1f}s, device={pipe.models['m3_behavior'].device}). Evaluating CERT ...", flush=True)
+    m3_dev = str(pipe.models["m3_behavior"].device) if "m3_behavior" in pipe.models else str(config["project"].get("device", "cpu"))
+    print(f"[run_mvp] Primary model ready (fit_seconds={pipe.fit_seconds:.1f}s, device={m3_dev}). Evaluating CERT ...", flush=True)
 
     results, test_scores = evaluate_cert(pipe, prepared, keep_test_scores=True)
     memory_probe("eval: CERT scored and evaluated")
@@ -1206,7 +1384,7 @@ def run_mvp(
     results["m6_fit_log"] = getattr(pipe.models.get("m6_joint"), "fit_log", None)
     results["m3_feature_columns"] = pipe.m3_feature_columns()
     results["fusion_input_columns"] = pipe.fusion_input_columns()
-    results["device"] = str(pipe.models["m3_behavior"].device)
+    results["device"] = str(pipe.models["m3_behavior"].device) if "m3_behavior" in pipe.models else str(config["project"].get("device", "cpu"))
     results["torch_threads"] = torch.get_num_threads()
 
     # Persist primary checkpoint and replay inputs *before* Ablation B so nothing is lost on timeout
@@ -1358,6 +1536,46 @@ def render_summary_md(results: dict[str, Any]) -> str:
             f"| {name} | {block['roc_auc']:.4f} | {block['pr_auc']:.4f} | {_pct(block.get('recall_at_fpr_0.001'))} | {_pct(block.get('recall_at_fpr_0.005'))} | "
             f"{_pct(block.get('recall_at_fpr_0.01'))} | {_pct(block.get('recall_at_fpr_0.05'))} | {_pct(op['recall'])} | {_pct(op['fpr'])} |"
         )
+    if "rcad_ml_vs_full" in results:
+        comp = results["rcad_ml_vs_full"]
+        lines += [
+            "",
+            "## RCAD-ML (Pure Learning Layer) vs RCAD-Full (+ Auto-Admitted Gates)",
+            "",
+            "| Variant | ROC-AUC | PR-AUC | R@0.1% | R@0.5% | R@1% | @op Recall / FPR | ITAdmin Logon FB |",
+            "| --- | --- | --- | --- | --- | --- | --- | --- |",
+        ]
+        for key, label in (("rcad_ml", "RCAD-ML (no hard gates)"), ("rcad_full", "RCAD-Full (+ auto-admitted gates)")):
+            row = comp[key]
+            tm = row["test"]
+            op = tm["blocked_at_operating_point"]
+            it_fb = row["test_false_block_rates"]["benign_itadmin_cross_host_logon"]["false_block_rate"]
+            lines.append(
+                f"| {label} | {tm['roc_auc']:.4f} | {tm['pr_auc']:.4f} | {_pct(tm.get('recall_at_fpr_0.001'))} | "
+                f"{_pct(tm.get('recall_at_fpr_0.005'))} | {_pct(tm.get('recall_at_fpr_0.01'))} | "
+                f"{_pct(op['recall'])} / {_pct(op['fpr'])} | {_pct(it_fb)} |"
+            )
+    if results.get("test_day1_onboarding_cold_start"):
+        day1 = results["test_day1_onboarding_cold_start"]
+        lines += [
+            "",
+            "## True Day-1 Onboarding Cold-Start (Unseen Users, Zero Pre-Test State)",
+            "",
+            "| Window | Events | Users | ROC-AUC | PR-AUC | R@1% | @op Recall | @op FPR | Benign Block Rate |",
+            "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+        ]
+        for key, label in (("overall", "All test"), ("first_7d", "First 7 days"), ("first_30d", "First 30 days")):
+            blk = day1.get(key)
+            if not blk:
+                continue
+            bm = blk["malicious_event"]
+            op = bm["blocked_at_operating_point"]
+            auc_s = "n/a" if bm.get("roc_auc") is None or bm["roc_auc"] != bm["roc_auc"] else f"{bm['roc_auc']:.4f}"
+            pr_s = "n/a" if bm.get("pr_auc") is None or bm["pr_auc"] != bm["pr_auc"] else f"{bm['pr_auc']:.4f}"
+            lines.append(
+                f"| {label} | {blk['events']} | {blk['users']} | {auc_s} | {pr_s} | "
+                f"{_pct(bm.get('recall_at_fpr_0.01'))} | {_pct(op['recall'])} | {_pct(op['fpr'])} | {_pct(blk.get('benign_block_rate'))} |"
+            )
     lines += [
         "",
         "## Industrial false-block rates on test (at the val-calibrated operating point)",

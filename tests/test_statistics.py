@@ -262,3 +262,40 @@ def test_report_resamples_insiders_not_accounts() -> None:
         report = significance_report(scores, reference="ours", n_resamples=10)
     assert pd.Series(seen["users"]).nunique() == 201 and "ins" in set(pd.Series(seen["users"]))
     assert report["users"] == 201 and set(report["holm"]) == {"p_gap", "delong"}
+
+
+def test_trapezoid_fallback_and_r62_baseline_markdown_header() -> None:
+    """NumPy 2.4+ drops `np.trapz` (no eager lookup); baseline markdown header follows `meta` dataset/split."""
+    from zt_engine.eval import statistics
+    from zt_engine.eval.baselines import render_baseline_comparison_md
+
+    assert callable(statistics._TRAPEZOID)
+    assert float(statistics._TRAPEZOID(np.array([0.0, 1.0]), np.array([0.0, 1.0]))) == pytest.approx(0.5)
+
+    dummy_row = {
+        "display_name": "T01 V2.0 (Ours)",
+        "test": {
+            "roc_auc": 0.99, "pr_auc": 0.54,
+            "recall_at_fpr_0.001": 0.64, "recall_at_fpr_0.005": 0.91,
+            "recall_at_fpr_0.01": 0.92, "recall_at_fpr_0.05": 0.98,
+            "blocked_at_operating_point": {"recall": 0.48, "fpr": 0.0092},
+        },
+        "test_seen_users": None,
+        "test_unseen_users_cold_start": None,
+        "test_false_block_rates": None,
+        "per_scenario": None,
+        "pre_exfiltration_lead_time": None,
+        "batch_amortized_ms_per_event": 0.067,
+    }
+    md = render_baseline_comparison_md(
+        {"t01_full": dummy_row},
+        meta={
+            "dataset_tag": "6.2",
+            "split": {"train": ["2010-01-01", "2010-05-31"], "val": ["2010-06-01", "2010-07-31"], "test": ["2010-08-01", "2011-05-31"]},
+            "target_val_fpr": 0.01,
+            "total_events": 7096976, "test_events": 4065121, "test_positives": 161, "unseen_users": 400, "device": "cuda",
+        },
+    )
+    assert "CERT r6.2 Benchmark" in md
+    assert "Train 2010-01-01..2010-05-31 / Val 2010-06-01..2010-07-31 / Test 2010-08-01..2011-05-31" in md
+    assert "CERT r5.2" not in md

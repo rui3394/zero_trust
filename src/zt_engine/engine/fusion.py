@@ -31,7 +31,11 @@ MODEL_ORDER: tuple[str, ...] = ("m1_identity", "m2_device", "m3_behavior", "m4_p
 EXTENDED_MODEL_ORDER: tuple[str, ...] = MODEL_ORDER + ("m6_joint",)
 DEFAULT_CORROBORATED_CHANNELS: tuple[str, ...] = ("m6_joint",)
 DEFAULT_CORROBORATION_P_THRESHOLD = 0.20
-FUSION_MODES: tuple[str, ...] = ("mean", "product", "noisy_or", "mean_tail", "logistic")
+DEFAULT_TAIL_POOL_TAU0 = 0.10
+DEFAULT_TAIL_POOL_Q = 2.0
+DEFAULT_TAIL_POOL_ETA_MIN = 0.50
+DEFAULT_TAIL_POOL_CORROB_SCALE = 1.0
+FUSION_MODES: tuple[str, ...] = ("mean", "product", "noisy_or", "tail_pool", "mean_tail", "logistic")
 PROBABILITY_FLOOR = 1e-4
 TIE_BREAK = 1e-3  # infinitesimal share of the plain mean, only to order exact ties
 # Each survival function is the benign-validation step rank of a score, averaged over a forward
@@ -139,6 +143,11 @@ class TailRiskFusion:
         seed: int = 42,
         corroborated_channels: tuple[str, ...] = DEFAULT_CORROBORATED_CHANNELS,
         corroboration_p_threshold: float = DEFAULT_CORROBORATION_P_THRESHOLD,
+        tail_pool_tau0: float = DEFAULT_TAIL_POOL_TAU0,
+        tail_pool_q: float = DEFAULT_TAIL_POOL_Q,
+        tail_pool_eta_min: float = DEFAULT_TAIL_POOL_ETA_MIN,
+        tail_pool_corrob_scale: float = DEFAULT_TAIL_POOL_CORROB_SCALE,
+        tail_pool_pmin: float = PROBABILITY_FLOOR,
     ) -> None:
         self.names = tuple(names)
         self.tail_mass = float(tail_mass)
@@ -152,6 +161,11 @@ class TailRiskFusion:
         self.corroborated_channels = tuple(c for c in corroborated_channels if c in self.names)
         self._corroborated = tuple(i for i, name in enumerate(self.names) if name in self.corroborated_channels)
         self.corroboration_p_threshold = float(corroboration_p_threshold)
+        self.tail_pool_tau0 = float(tail_pool_tau0)
+        self.tail_pool_q = float(tail_pool_q)
+        self.tail_pool_eta_min = float(tail_pool_eta_min)
+        self.tail_pool_corrob_scale = float(tail_pool_corrob_scale)
+        self.tail_pool_pmin = float(tail_pool_pmin)
         self.mode: str | None = None
         self.comparison: dict[str, dict[str, float]] = {}
         self._sorted: list[np.ndarray] = []
@@ -173,6 +187,11 @@ class TailRiskFusion:
         if "_cdf" not in self.__dict__ or not self._cdf or "window" not in self._cdf[0]:
             # A checkpoint from before the knots were cached, or cached by another smoothing law.
             self._cdf = [self._continuous_cdf(sorted_risk) for sorted_risk in self._sorted]
+        self.__dict__.setdefault("tail_pool_tau0", DEFAULT_TAIL_POOL_TAU0)
+        self.__dict__.setdefault("tail_pool_q", DEFAULT_TAIL_POOL_Q)
+        self.__dict__.setdefault("tail_pool_eta_min", DEFAULT_TAIL_POOL_ETA_MIN)
+        self.__dict__.setdefault("tail_pool_corrob_scale", DEFAULT_TAIL_POOL_CORROB_SCALE)
+        self.__dict__.setdefault("tail_pool_pmin", PROBABILITY_FLOOR)
 
     # ------------------------------------------------------------------ fitting
     def fit(self, trust: np.ndarray, confidence: np.ndarray, benign: np.ndarray, labels: np.ndarray) -> TailRiskFusion:
@@ -237,6 +256,11 @@ class TailRiskFusion:
             seed=self.seed,
             corroborated_channels=self.corroborated_channels,
             corroboration_p_threshold=self.corroboration_p_threshold,
+            tail_pool_tau0=self.tail_pool_tau0,
+            tail_pool_q=self.tail_pool_q,
+            tail_pool_eta_min=self.tail_pool_eta_min,
+            tail_pool_corrob_scale=self.tail_pool_corrob_scale,
+            tail_pool_pmin=self.tail_pool_pmin,
         ).fit(trust[:, keep], confidence[:, keep], benign, labels)
 
     # ------------------------------------------------------------------ transform
@@ -345,6 +369,31 @@ class TailRiskFusion:
             wc = w[None, :] * np.asarray(confidence, dtype=np.float64) * salience
             denom = np.maximum(wc.sum(axis=1), 1e-12)
             return np.exp((wc * np.log(np.clip(p, PROBABILITY_FLOOR, 1.0))).sum(axis=1) / denom) - tie
+        if mode == "tail_pool":
+            # Truncated Excess Log-Survival Pooling (zero dilution from routine/silent channels):
+            # e_m = max(0, -ln(max(p_m, p_min) / tau_0)); routine channels (p_m >= tau_0) give e_m = 0.
+            # Second-order channels (m6_joint) receive a smooth soft corroboration gate g_c in [eta_min, 1]
+            # monotonically increasing with max_{m <= 5} e_m. Pooled via L_q norm without dividing by sum(w_m C_m).
+            w = np.array([self.weights[name] for name in self.names], dtype=np.float64)
+            tau0 = max(float(getattr(self, "tail_pool_tau0", DEFAULT_TAIL_POOL_TAU0)), 1e-6)
+            q = max(float(getattr(self, "tail_pool_q", DEFAULT_TAIL_POOL_Q)), 1.0)
+            eta_min = float(np.clip(getattr(self, "tail_pool_eta_min", DEFAULT_TAIL_POOL_ETA_MIN), 0.0, 1.0))
+            corrob_scale = max(float(getattr(self, "tail_pool_corrob_scale", DEFAULT_TAIL_POOL_CORROB_SCALE)), 1e-6)
+            pmin = float(getattr(self, "tail_pool_pmin", PROBABILITY_FLOOR))
+            excess = np.maximum(0.0, -np.log(np.maximum(p, pmin) / tau0))
+            terms = w[None, :] * np.asarray(confidence, dtype=np.float64) * excess
+            first_order = [i for i in range(len(self.names)) if i not in self._corroborated]
+            if self._corroborated and first_order:
+                e_first_max = excess[:, first_order].max(axis=1)
+                g_corrob = eta_min + (1.0 - eta_min) * (1.0 - np.exp(-e_first_max / corrob_scale))
+                for i in self._corroborated:
+                    terms[:, i] = terms[:, i] * g_corrob
+            if abs(q - 1.0) < 1e-9:
+                h_fused = terms.sum(axis=1)
+            else:
+                h_fused = np.power(np.power(terms, q).sum(axis=1), 1.0 / q)
+            # Fold the infinitesimal tie-break into log-hazard space so extreme tails never clip to 0.0.
+            return np.exp(-(h_fused + tie))
         if mode == "mean_tail":
             return np.clip(1.0 - self.tail_risk(trust, confidence).mean(axis=1) - tie, 0.0, 1.0)
         if mode == "product":

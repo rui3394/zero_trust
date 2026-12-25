@@ -172,10 +172,11 @@ LDAP_ATTRS = ["role", "functional_unit", "department", "supervisor_id"]
 
 
 def build_ldap_lookup(ldap_df: pd.DataFrame) -> pd.DataFrame:
-    """Complete the `(user, month)` grid: attributes roll forward, leading gaps backfill.
+    """Complete the `(user, month)` grid using strictly causal forward-fill only.
 
-    `ldap_active` stays False for months where the user is absent from that month's roster, so a
-    later departure (or a later hire) is never attributed to an earlier month.
+    `ldap_active` stays False for months where the user is absent from that month's roster.
+    Pre-hire months before a user's first roster appearance never backfill from future snapshots:
+    `functional_unit` defaults to `"Unknown"` and `role`/`department`/`supervisor_id` stay empty.
     """
     months = np.sort(ldap_df["month_idx"].unique())
     users = np.sort(ldap_df["user_id"].unique())
@@ -183,9 +184,11 @@ def build_ldap_lookup(ldap_df: pd.DataFrame) -> pd.DataFrame:
     grid = grid.merge(ldap_df, on=["user_id", "month_idx"], how="left")
     grid["ldap_active"] = grid["role"].notna()
     user_groups = grid.groupby("user_id", sort=False)
-    grid[LDAP_ATTRS] = (
-        user_groups[LDAP_ATTRS].ffill().groupby(grid["user_id"], sort=False).bfill().fillna("").astype(str)
-    )
+    filled = user_groups[LDAP_ATTRS].ffill()
+    filled["functional_unit"] = filled["functional_unit"].fillna(UNKNOWN_DOMAIN).replace("", UNKNOWN_DOMAIN)
+    for col in ("role", "department", "supervisor_id"):
+        filled[col] = filled[col].fillna("")
+    grid[LDAP_ATTRS] = filled.astype(str)
     return grid
 
 
@@ -198,7 +201,7 @@ def attach_point_in_time_ldap(events: pd.DataFrame, ldap_lookup: pd.DataFrame) -
     )
     joined["subject_ldap_active"] = joined["ldap_active"].fillna(False).astype(bool)
     joined["subject_role_tier"] = joined["role"].fillna("").map(map_role_tier)
-    joined["subject_domain"] = joined["functional_unit"].fillna(UNKNOWN_DOMAIN)
+    joined["subject_domain"] = joined["functional_unit"].replace("", UNKNOWN_DOMAIN).fillna(UNKNOWN_DOMAIN)
     joined["subject_supervisor_id"] = joined["supervisor_id"].fillna("")
     return joined.drop(columns=["month_idx", "user_id", *LDAP_ATTRS, "ldap_active"])
 
@@ -311,12 +314,69 @@ def _attach_answers(
     return out.drop(columns=["scenario", "start", "end"])
 
 
+def strip_canary_metadata(df: pd.DataFrame) -> pd.DataFrame:
+    """Scrub decoy/canary metadata from `asset_id` and `asset_sensitivity`, preserving `eval_is_decoy_hit`.
+
+    Allows pre-built canonical Parquets to run cleanly under `use_canary_metadata=False` with zero
+    decoy leakage into features: `decoy|<domain>|<ext>` is mapped back to `removable|...` (when
+    `exfil_channel_flag` is True) or `local|...`, and `asset_sensitivity` on file/decoy rows is
+    recomputed strictly from business-domain rules (`DOMAIN_SENSITIVITY`).
+    """
+    out = df.copy()
+    asset_str = out["asset_id"].astype(str)
+    decoy_prefix = asset_str.str.startswith("decoy|").to_numpy()
+    exfil = (
+        out["exfil_channel_flag"].fillna(False).to_numpy(dtype=bool)
+        if "exfil_channel_flag" in out.columns
+        else np.zeros(len(out), dtype=bool)
+    )
+    if decoy_prefix.any():
+        prefixes = np.where(exfil[decoy_prefix], "removable|", "local|")
+        old_vals = asset_str.to_numpy(dtype=object)
+        updated = old_vals.copy()
+        updated[decoy_prefix] = [p + s[6:] for p, s in zip(prefixes, old_vals[decoy_prefix])]
+        if isinstance(out["asset_id"].dtype, pd.CategoricalDtype):
+            out["asset_id"] = pd.Categorical(updated)
+        else:
+            out["asset_id"] = updated
+    elif isinstance(out["asset_id"].dtype, pd.CategoricalDtype):
+        if any(str(c).startswith("decoy|") for c in out["asset_id"].cat.categories):
+            out["asset_id"] = out["asset_id"].cat.remove_unused_categories()
+
+    is_file = (
+        out["source_type"].astype(str).eq("file").to_numpy()
+        if "source_type" in out.columns
+        else np.zeros(len(out), dtype=bool)
+    )
+    is_decoy = (
+        out["eval_is_decoy_hit"].fillna(False).to_numpy(dtype=bool)
+        if "eval_is_decoy_hit" in out.columns
+        else np.zeros(len(out), dtype=bool)
+    )
+    recompute = is_file | is_decoy | decoy_prefix
+    if recompute.any():
+        sens = (
+            out.loc[recompute, "subject_domain"]
+            .astype(str)
+            .map(DOMAIN_SENSITIVITY)
+            .astype("float64")
+            .fillna(AssetSensitivity.C3_LOW)
+            .astype("int8")
+            .to_numpy()
+        )
+        cur_sens = out["asset_sensitivity"].to_numpy(dtype="int8").copy()
+        cur_sens[recompute] = sens
+        out["asset_sensitivity"] = cur_sens
+    return out
+
+
 def iter_cert_canonical_chunks(
     cert_dir: str | Path,
     *,
     selected_users: Iterable[str] | None = None,
     chunksize: int = 200_000,
     dataset_tag: str = CERT_DATASET_TAG,
+    use_canary_metadata: bool = True,
 ) -> Iterator[pd.DataFrame]:
     """Yield canonical 12-field DataFrames from logon, device, and file (skipping `content`)."""
     cert_dir = Path(cert_dir)
@@ -381,12 +441,16 @@ def iter_cert_canonical_chunks(
                 ext = ext.where(filename.str.contains(r"\.", regex=True), "none")
                 decoy = out["eval_is_decoy_hit"].to_numpy()
                 removable = filename.str.lower().str.startswith(REMOVABLE_DRIVE).to_numpy()
-                kind = np.where(decoy, "decoy", np.where(removable, "removable", "local"))
+                if use_canary_metadata:
+                    kind = np.where(decoy, "decoy", np.where(removable, "removable", "local"))
+                else:
+                    kind = np.where(removable, "removable", "local")
                 # Shared logical assets: (kind | subject business domain | file suffix).
                 out["asset_id"] = [f"{k}|{d}|{e}" for k, d, e in zip(kind, out["subject_domain"], ext)]
                 sens = out["subject_domain"].map(DOMAIN_SENSITIVITY).astype("float64").fillna(AssetSensitivity.C3_LOW)
                 out["asset_sensitivity"] = sens.astype("int8")
-                out.loc[out["eval_is_decoy_hit"], "asset_sensitivity"] = AssetSensitivity.C1_HIGH
+                if use_canary_metadata:
+                    out.loc[out["eval_is_decoy_hit"], "asset_sensitivity"] = AssetSensitivity.C1_HIGH
 
             # A-priori value only: the host/asset-domain version is injected by `splits.py`
             # from a train-only host-domain table (never fitted on the full ETL stream).

@@ -27,7 +27,7 @@ from zt_engine.models.base import insider_identity
 METRICS: tuple[str, ...] = ("roc_auc", "pr_auc", *(f"recall_at_fpr_{t:g}" for t in DEFAULT_FPR_TARGETS))
 # Key columns of a persisted score file: they identify the test events every method shares.
 KEY_COLUMNS: tuple[str, ...] = ("subject_id", "insider", "scenario", "malicious", "insider_window", "timestamp")
-_TRAPEZOID = getattr(np, "trapezoid", np.trapz)  # renamed in NumPy 2
+_TRAPEZOID = getattr(np, "trapezoid", None) or getattr(np, "trapz")  # renamed in NumPy 2; trapz removed in 2.4
 
 
 # --------------------------------------------------------------------------- persisted per-event test scores

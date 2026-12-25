@@ -60,6 +60,7 @@ MAD_TO_STD = 1.4826  # median absolute deviation -> sigma under normality
 SCALE_FLOOR = 1e-3
 DEFAULT_SHRINKAGE: dict[str, Any] = {
     "enabled": True,
+    "mode": "z_shrink",  # "role_only" (lam=0) | "naive_user" (lam=1, untrimmed/unfloored) | "z_shrink" (full)
     "kappa": 250.0,  # pseudo-count of the role reference against the user's own train samples
     "alpha_dev": 0.50,  # largest share of the user's own z in the effective deviation z
     "alpha_nll": 0.35,  # ... and in the effective head-NLL z
@@ -68,6 +69,8 @@ DEFAULT_SHRINKAGE: dict[str, Any] = {
     "nll_std_floor": 0.60,  # ... same for the head-NLL scale
     "min_user_events": 50,  # below this the user keeps the pure role reference (`lam = 0`)
 }
+SHRINKAGE_MODES: tuple[str, ...] = ("role_only", "naive_user", "z_shrink")
+M3_BACKBONES: tuple[str, ...] = ("dual_gcn_gru", "plain_gru", "causal_transformer")
 INDEX_ROLE = {v: k for k, v in ROLE_INDEX.items()}
 
 
@@ -327,6 +330,239 @@ class CausalDualGCNGRU(nn.Module):
         return self.gru(node[None, None], hidden[None])[1][0]
 
 
+class PlainGRUNet(nn.Module):
+    """Strictly causal unidirectional GRU sequence backbone (no GCN layers)."""
+
+    backbone_name: str = "plain_gru"
+
+    def __init__(
+        self,
+        n_domains: int,
+        n_assets: int,
+        n_actions: int,
+        *,
+        n_numeric: int = len(M3_NUMERIC_COLUMNS),
+        hidden_dim: int = 32,
+        causal_only: bool = True,
+        explicit_window: int = DEFAULT_EXPLICIT_WINDOW,
+        implicit_window: int = DEFAULT_IMPLICIT_WINDOW,
+    ) -> None:
+        super().__init__()
+        self.causal_only = causal_only
+        self.explicit_window = explicit_window
+        self.implicit_window = implicit_window
+        self.tau = 1.0
+        sizes = (len(ROLE_INDEX) + 1, n_domains, n_actions + 1, 4, 6, n_assets)
+        self.embeddings = nn.ModuleList([nn.Embedding(size, dim) for size, dim in zip(sizes, EMBEDDING_SIZES)])
+        self.num_proj = nn.Linear(n_numeric, 8)
+        self.in_proj = nn.Linear(sum(EMBEDDING_SIZES) + 8, hidden_dim)
+        self.gru = nn.GRU(hidden_dim, hidden_dim, batch_first=True, bidirectional=not causal_only)
+        self.bi_proj = nn.Linear(2 * hidden_dim, hidden_dim) if not causal_only else nn.Identity()
+        self.init_state = nn.Parameter(torch.zeros(hidden_dim))
+        self.init_proj = nn.Linear(hidden_dim, hidden_dim)
+        self.head_action = nn.Linear(hidden_dim, n_actions)
+        self.head_host = nn.Linear(hidden_dim, 5)
+        self.head_sensitivity = nn.Linear(hidden_dim, 3)
+        self.head_binary = nn.Linear(hidden_dim, 2)
+        self.prototypes = nn.Parameter(torch.randn(len(ROLE_INDEX) + 1, hidden_dim) * 0.1)
+
+    def embed(self, cat: torch.Tensor, num: torch.Tensor) -> torch.Tensor:
+        parts = [emb(cat[..., i]) for i, emb in enumerate(self.embeddings)] + [self.num_proj(num)]
+        return torch.tanh(self.in_proj(torch.cat(parts, dim=-1)))
+
+    def decode(self, states: torch.Tensor) -> dict[str, torch.Tensor]:
+        return {
+            "action": self.head_action(states),
+            "host_class": self.head_host(states),
+            "asset_sensitivity": self.head_sensitivity(states),
+            "binary": self.head_binary(states),
+        }
+
+    def initial_logits(self, batch: int) -> dict[str, torch.Tensor]:
+        state = torch.tanh(self.init_proj(self.init_state))
+        return {name: head[None, None, :].expand(batch, 1, head.shape[-1]) for name, head in self.decode(state).items()}
+
+    def forward(
+        self, cat: torch.Tensor, num: torch.Tensor, same_host: torch.Tensor, same_asset: torch.Tensor, valid: torch.Tensor
+    ) -> tuple[dict[str, torch.Tensor], torch.Tensor]:
+        del same_host, same_asset, valid
+        x = self.embed(cat, num)
+        states = self.bi_proj(self.gru(x)[0])
+        logits = self.decode(states)
+        first = self.initial_logits(x.shape[0])
+        return {name: torch.cat([first[name], head[:, :-1]], dim=1) for name, head in logits.items()}, F.normalize(states, dim=-1)
+
+    def gru_step(self, hidden: torch.Tensor, node: torch.Tensor) -> torch.Tensor:
+        return self.gru(node[None, None], hidden[None])[1][0]
+
+
+class _CausalWindowAttnBlock(nn.Module):
+    """Pre-LN band-causal multi-head self-attention block with relative distance bias (O(L * W) memory)."""
+
+    def __init__(self, hidden_dim: int, n_heads: int, window: int, *, causal_only: bool = True) -> None:
+        super().__init__()
+        self.hidden_dim = hidden_dim
+        self.n_heads = n_heads
+        self.head_dim = hidden_dim // n_heads
+        self.window = int(window)
+        self.causal_only = bool(causal_only)
+        self.norm1 = nn.LayerNorm(hidden_dim)
+        self.q_proj = nn.Linear(hidden_dim, hidden_dim)
+        self.k_proj = nn.Linear(hidden_dim, hidden_dim)
+        self.v_proj = nn.Linear(hidden_dim, hidden_dim)
+        self.o_proj = nn.Linear(hidden_dim, hidden_dim)
+        self.rel_bias = nn.Parameter(torch.zeros(n_heads, self.window))
+        self.norm2 = nn.LayerNorm(hidden_dim)
+        self.ffn = nn.Sequential(
+            nn.Linear(hidden_dim, 2 * hidden_dim),
+            nn.GELU(),
+            nn.Linear(2 * hidden_dim, hidden_dim),
+        )
+
+    def forward(self, x: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
+        b, length, d = x.shape
+        h_in = self.norm1(x)
+        q = self.q_proj(h_in).view(b, length, self.n_heads, self.head_dim)
+        k = self.k_proj(h_in)
+        v = self.v_proj(h_in)
+        scale = self.head_dim ** -0.5
+        if self.causal_only:
+            w = self.window
+            k_win = F.pad(k, (0, 0, w - 1, 0)).unfold(1, w, 1).permute(0, 1, 3, 2).view(b, length, w, self.n_heads, self.head_dim)
+            v_win = F.pad(v, (0, 0, w - 1, 0)).unfold(1, w, 1).permute(0, 1, 3, 2).view(b, length, w, self.n_heads, self.head_dim)
+            reach = (F.pad(valid, (w - 1, 0)).unfold(1, w, 1) > 0.5) & (valid[:, :, None] > 0.5)
+            scores = torch.einsum("blhd,blwhd->blhw", q, k_win) * scale + self.rel_bias[None, None, :, :]
+            scores = scores.masked_fill(~reach[:, :, None, :], -1e9)
+            attn = torch.softmax(scores, dim=-1) * reach[:, :, None, :].to(x.dtype)
+            ctx = torch.einsum("blhw,blwhd->blhd", attn, v_win).reshape(b, length, d)
+        else:
+            k_full = k.view(b, length, self.n_heads, self.head_dim)
+            v_full = v.view(b, length, self.n_heads, self.head_dim)
+            reach = (valid[:, None, :] > 0.5) & (valid[:, :, None] > 0.5)
+            scores = torch.einsum("blhd,bshd->blhs", q, k_full) * scale
+            scores = scores.masked_fill(~reach[:, :, None, :], -1e9)
+            attn = torch.softmax(scores, dim=-1) * reach[:, :, None, :].to(x.dtype)
+            ctx = torch.einsum("blhs,bshd->blhd", attn, v_full).reshape(b, length, d)
+        x = x + self.o_proj(ctx)
+        x = x + self.ffn(self.norm2(x))
+        return x
+
+    def step(self, x_t: torch.Tensor, k_ring: Any, v_ring: Any) -> torch.Tensor:
+        """Exact O(W) single-step causal attention matching `forward` bit-for-bit."""
+        h_in = self.norm1(x_t)
+        q_t = self.q_proj(h_in).view(self.n_heads, self.head_dim)
+        k_t = self.k_proj(h_in)
+        v_t = self.v_proj(h_in)
+        k_win = k_ring.append_and_view(k_t)
+        v_win = v_ring.append_and_view(v_t)
+        p = k_win.shape[0]
+        k_view = k_win.view(p, self.n_heads, self.head_dim)
+        v_view = v_win.view(p, self.n_heads, self.head_dim)
+        scores = torch.einsum("hd,phd->hp", q_t, k_view) * (self.head_dim ** -0.5) + self.rel_bias[:, self.window - p :]
+        attn = torch.softmax(scores, dim=-1)
+        ctx = torch.einsum("hp,phd->hd", attn, v_view).reshape(self.hidden_dim)
+        out = x_t + self.o_proj(ctx)
+        return out + self.ffn(self.norm2(out))
+
+
+class CausalTransformerNet(nn.Module):
+    """Strictly causal 2-layer band-window Transformer sequence backbone."""
+
+    backbone_name: str = "causal_transformer"
+
+    def __init__(
+        self,
+        n_domains: int,
+        n_assets: int,
+        n_actions: int,
+        *,
+        n_numeric: int = len(M3_NUMERIC_COLUMNS),
+        hidden_dim: int = 32,
+        causal_only: bool = True,
+        explicit_window: int = DEFAULT_EXPLICIT_WINDOW,
+        implicit_window: int = DEFAULT_IMPLICIT_WINDOW,
+        n_layers: int = 2,
+    ) -> None:
+        super().__init__()
+        self.causal_only = causal_only
+        self.explicit_window = explicit_window
+        self.implicit_window = implicit_window
+        self.tau = 1.0
+        n_heads = 4 if hidden_dim % 4 == 0 else (2 if hidden_dim % 2 == 0 else 1)
+        sizes = (len(ROLE_INDEX) + 1, n_domains, n_actions + 1, 4, 6, n_assets)
+        self.embeddings = nn.ModuleList([nn.Embedding(size, dim) for size, dim in zip(sizes, EMBEDDING_SIZES)])
+        self.num_proj = nn.Linear(n_numeric, 8)
+        self.in_proj = nn.Linear(sum(EMBEDDING_SIZES) + 8, hidden_dim)
+        self.blocks = nn.ModuleList(
+            [_CausalWindowAttnBlock(hidden_dim, n_heads, explicit_window, causal_only=causal_only) for _ in range(n_layers)]
+        )
+        self.final_norm = nn.LayerNorm(hidden_dim)
+        self.init_state = nn.Parameter(torch.zeros(hidden_dim))
+        self.init_proj = nn.Linear(hidden_dim, hidden_dim)
+        self.head_action = nn.Linear(hidden_dim, n_actions)
+        self.head_host = nn.Linear(hidden_dim, 5)
+        self.head_sensitivity = nn.Linear(hidden_dim, 3)
+        self.head_binary = nn.Linear(hidden_dim, 2)
+        self.prototypes = nn.Parameter(torch.randn(len(ROLE_INDEX) + 1, hidden_dim) * 0.1)
+
+    def embed(self, cat: torch.Tensor, num: torch.Tensor) -> torch.Tensor:
+        parts = [emb(cat[..., i]) for i, emb in enumerate(self.embeddings)] + [self.num_proj(num)]
+        return torch.tanh(self.in_proj(torch.cat(parts, dim=-1)))
+
+    def decode(self, states: torch.Tensor) -> dict[str, torch.Tensor]:
+        return {
+            "action": self.head_action(states),
+            "host_class": self.head_host(states),
+            "asset_sensitivity": self.head_sensitivity(states),
+            "binary": self.head_binary(states),
+        }
+
+    def initial_logits(self, batch: int) -> dict[str, torch.Tensor]:
+        state = torch.tanh(self.init_proj(self.init_state))
+        return {name: head[None, None, :].expand(batch, 1, head.shape[-1]) for name, head in self.decode(state).items()}
+
+    def forward(
+        self, cat: torch.Tensor, num: torch.Tensor, same_host: torch.Tensor, same_asset: torch.Tensor, valid: torch.Tensor
+    ) -> tuple[dict[str, torch.Tensor], torch.Tensor]:
+        del same_host, same_asset
+        h = self.embed(cat, num)
+        for block in self.blocks:
+            h = block(h, valid)
+        states = self.final_norm(h)
+        logits = self.decode(states)
+        first = self.initial_logits(h.shape[0])
+        return {name: torch.cat([first[name], head[:, :-1]], dim=1) for name, head in logits.items()}, F.normalize(states, dim=-1)
+
+
+def build_m3_backbone(
+    backbone: str,
+    n_domains: int,
+    n_assets: int,
+    n_actions: int,
+    *,
+    hidden_dim: int = 32,
+    causal_only: bool = True,
+    explicit_window: int = DEFAULT_EXPLICIT_WINDOW,
+    implicit_window: int = DEFAULT_IMPLICIT_WINDOW,
+) -> nn.Module:
+    if backbone == "dual_gcn_gru":
+        return CausalDualGCNGRU(
+            n_domains, n_assets, n_actions, hidden_dim=hidden_dim,
+            causal_only=causal_only, explicit_window=explicit_window, implicit_window=implicit_window,
+        )
+    if backbone == "plain_gru":
+        return PlainGRUNet(
+            n_domains, n_assets, n_actions, hidden_dim=hidden_dim,
+            causal_only=causal_only, explicit_window=explicit_window, implicit_window=implicit_window,
+        )
+    if backbone == "causal_transformer":
+        return CausalTransformerNet(
+            n_domains, n_assets, n_actions, hidden_dim=hidden_dim,
+            causal_only=causal_only, explicit_window=explicit_window, implicit_window=implicit_window,
+        )
+    raise ValueError(f"Unsupported M3 backbone {backbone!r}; expected one of {M3_BACKBONES}")
+
+
 def head_nll(out: dict[str, torch.Tensor], target: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
     """Per-step negative log-likelihood of every head, shaped like the batch `(B, L)`."""
     shape = target["action"].shape
@@ -378,26 +614,40 @@ class BehaviorTrustModel(BaseTrustModel):
         device: str = "auto",
         implicit_window: int = DEFAULT_IMPLICIT_WINDOW,
         bayesian_shrinkage: Mapping[str, Any] | None = None,
+        backbone: str = "dual_gcn_gru",
     ) -> None:
         if allow_cheat_words:
             raise ValueError(
                 "allow_cheat_words=True is not supported: the canonical Parquet never stores "
                 "Wikileaks/Dropbox/keylogger/Jobs tokens, so there is nothing to switch on."
             )
+        if backbone not in M3_BACKBONES:
+            raise ValueError(f"Unsupported M3 backbone {backbone!r}; expected one of {M3_BACKBONES}")
         self.causal_only = causal_only
         self.allow_cheat_words = allow_cheat_words
         self.window_size = window_size
         self.implicit_window = implicit_window
         self.hidden_dim = hidden_dim
+        self.backbone = str(backbone)
         self.device_name = device
         self.device = resolve_device(device)
-        self.shrinkage: dict[str, float] = {
+        raw_shrink = dict(bayesian_shrinkage or {})
+        if "mode" in raw_shrink and raw_shrink["mode"] is not None:
+            shrink_mode = str(raw_shrink["mode"])
+            if shrink_mode not in SHRINKAGE_MODES:
+                raise ValueError(f"Unsupported shrinkage mode {shrink_mode!r}; expected one of {SHRINKAGE_MODES}")
+            shrink_enabled = shrink_mode != "role_only"
+        else:
+            shrink_enabled = bool(raw_shrink.get("enabled", DEFAULT_SHRINKAGE["enabled"]))
+            shrink_mode = "z_shrink" if shrink_enabled else "role_only"
+        self.shrinkage: dict[str, Any] = {
             **DEFAULT_SHRINKAGE,
-            **{k: float(v) for k, v in (bayesian_shrinkage or {}).items() if k != "enabled"},
-            "enabled": bool((bayesian_shrinkage or {}).get("enabled", DEFAULT_SHRINKAGE["enabled"])),
+            **{k: float(v) for k, v in raw_shrink.items() if k not in ("enabled", "mode")},
+            "enabled": shrink_enabled,
+            "mode": shrink_mode,
         }
         self.spec: FeatureSpec | None = None
-        self.net: CausalDualGCNGRU | None = None
+        self.net: nn.Module | None = None
         self.ref_nll: np.ndarray | None = None  # per head: 99th percentile of normal train events
         self.ref_dev: dict[str, float] = {}
         self.shrink: dict[str, Any] | None = None  # role-level robust references (None = no shrinkage)
@@ -411,11 +661,14 @@ class BehaviorTrustModel(BaseTrustModel):
         self.online_states: dict[str, OnlineBehaviorState] = {}
 
     def __setstate__(self, state: dict[str, Any]) -> None:
-        # A checkpoint written before the empirical-Bayes shrinkage existed keeps the pure role reference.
+        # A checkpoint written before the empirical-Bayes shrinkage / pluggable backbones existed.
         self.__dict__.update(state)
         for name, value in (("shrink", None), ("user_count", {}), ("_user_index", {}), ("_user_proto", None), ("_user_stats", None)):
             self.__dict__.setdefault(name, value)
-        self.__dict__.setdefault("shrinkage", {**DEFAULT_SHRINKAGE, "enabled": False})
+        self.__dict__.setdefault("backbone", "dual_gcn_gru")
+        self.__dict__.setdefault("shrinkage", {**DEFAULT_SHRINKAGE, "enabled": False, "mode": "role_only"})
+        if "mode" not in self.shrinkage:
+            self.shrinkage["mode"] = "z_shrink" if self.shrinkage.get("enabled", False) else "role_only"
 
     # ------------------------------------------------------------------ encoding
     def encode(self, df: pd.DataFrame) -> dict[str, np.ndarray]:
@@ -504,7 +757,8 @@ class BehaviorTrustModel(BaseTrustModel):
         self.spec = fit_feature_spec(df.loc[spec_rows, ["subject_domain", "asset_id", "action_canonical"]])
         feats = self.encode(df)
         groups = self._groups(feats)
-        self.net = CausalDualGCNGRU(
+        self.net = build_m3_backbone(
+            self.backbone,
             self.spec.n_domains, self.spec.n_assets, self.spec.n_actions, hidden_dim=self.hidden_dim,
             causal_only=self.causal_only, explicit_window=self.window_size, implicit_window=self.implicit_window,
         ).to(self.device)
@@ -664,10 +918,17 @@ class BehaviorTrustModel(BaseTrustModel):
         self._fitted_cache = cache
 
     def _fit_shrinkage(self, cache: dict[str, np.ndarray], usable: np.ndarray, subjects: np.ndarray) -> None:
-        """Robust role references and 5%-trimmed per-user references, on usable train events only."""
+        """Role references and per-user references on usable train events only.
+
+        Supports three modes:
+        * `role_only` (`enabled=False`): pure role references (`lam = 0`).
+        * `naive_user`: untrimmed per-user mean/std without variance floor (`lam = 1`, ablation baseline).
+        * `z_shrink`: 5%-trimmed robust MAD per-user reference with role variance floor & EB shrinkage.
+        """
         self.shrink, self.user_count, self._user_index, self._user_proto, self._user_stats = None, {}, {}, None, None
         cfg = self.shrinkage
-        if not cfg["enabled"]:
+        mode = str(cfg.get("mode", "z_shrink" if cfg.get("enabled", False) else "role_only"))
+        if mode == "role_only" or not cfg["enabled"]:
             return
         dev, roles, states = cache["dev"], cache["roles"], cache["states"]
         risk, _, _ = weighted_risk(cache["nll"], cache["unseen"], self.ref_nll)
@@ -696,25 +957,39 @@ class BehaviorTrustModel(BaseTrustModel):
         sorted_users = users[order]
         starts = np.flatnonzero(np.r_[True, sorted_users[1:] != sorted_users[:-1]])
         protos, stats = [], []
+        min_events = 2 if mode == "naive_user" else int(cfg["min_user_events"])
         for a, b in zip(starts, np.r_[starts[1:], len(order)]):
             n_u = b - a
-            if n_u < cfg["min_user_events"]:
+            if n_u < min_events:
                 continue
             rows = idx[order[a:b]]
             names, counts = np.unique(roles[rows], return_counts=True)
             role = INDEX_ROLE.get(int(names[np.argmax(counts)]), "")
-            keep = int(np.ceil(cfg["trim_q"] * n_u))
-            trimmed = rows[np.argsort(dev[rows], kind="stable")[:keep]]  # drop the 5% most role-deviating
-            hidden = states[trimmed].astype(np.float64)
-            proto = hidden.mean(axis=0)
-            norm = float(np.linalg.norm(proto))
-            proto = proto / norm if norm > 1e-12 else proto
-            d_user = 1.0 - (hidden * proto).sum(axis=1)
-            m_dev, s_dev = robust(d_user)
-            s_dev = max(s_dev, cfg["dev_std_floor"] * dev_scale.get(role, g_dev[1]))
-            low = rows[np.argsort(risk[rows], kind="stable")[:keep]]  # ... and the 5% highest-NLL
-            m_nll, s_nll = robust(risk[low])
-            s_nll = max(s_nll, cfg["nll_std_floor"] * nll_scale.get(role, g_nll[1]))
+            if mode == "naive_user":
+                # Ablation: no trimming, no variance floor, pure user sample mean/std (lam = 1).
+                hidden = states[rows].astype(np.float64)
+                proto = hidden.mean(axis=0)
+                norm = float(np.linalg.norm(proto))
+                proto = proto / norm if norm > 1e-12 else proto
+                d_user = 1.0 - (hidden * proto).sum(axis=1)
+                m_dev = float(d_user.mean())
+                s_dev = max(float(d_user.std()), SCALE_FLOOR)
+                r_user = risk[rows]
+                m_nll = float(r_user.mean())
+                s_nll = max(float(r_user.std()), SCALE_FLOOR)
+            else:
+                keep = int(np.ceil(cfg["trim_q"] * n_u))
+                trimmed = rows[np.argsort(dev[rows], kind="stable")[:keep]]  # drop the 5% most role-deviating
+                hidden = states[trimmed].astype(np.float64)
+                proto = hidden.mean(axis=0)
+                norm = float(np.linalg.norm(proto))
+                proto = proto / norm if norm > 1e-12 else proto
+                d_user = 1.0 - (hidden * proto).sum(axis=1)
+                m_dev, s_dev = robust(d_user)
+                s_dev = max(s_dev, cfg["dev_std_floor"] * dev_scale.get(role, g_dev[1]))
+                low = rows[np.argsort(risk[rows], kind="stable")[:keep]]  # ... and the 5% highest-NLL
+                m_nll, s_nll = robust(risk[low])
+                s_nll = max(s_nll, cfg["nll_std_floor"] * nll_scale.get(role, g_nll[1]))
             self.user_count[str(sorted_users[a])] = int(n_u)
             self._user_index[str(sorted_users[a])] = len(protos)
             protos.append(proto)
@@ -745,7 +1020,13 @@ class BehaviorTrustModel(BaseTrustModel):
         safe = np.where(profiled, rows, 0)
         stats = self._user_stats[safe]
         n_u = np.where(profiled, stats[:, 0], 0.0)  # an unseen user has `n_u = 0` -> `lam = 0`
-        lam = n_u / (n_u + cfg["kappa"])
+        mode = str(cfg.get("mode", "z_shrink"))
+        if mode == "naive_user":
+            lam = np.where(profiled, 1.0, 0.0)
+            alpha_dev, alpha_nll = 1.0, 1.0
+        else:
+            lam = n_u / (n_u + cfg["kappa"])
+            alpha_dev, alpha_nll = float(cfg["alpha_dev"]), float(cfg["alpha_nll"])
         d_user = np.zeros(len(dev), dtype=np.float64)
         if profiled.any():
             hit = np.flatnonzero(profiled)
@@ -759,10 +1040,10 @@ class BehaviorTrustModel(BaseTrustModel):
             return roles(loc, glob[0]), roles(scale, glob[1])
 
         loc, scale = role_reference(tab["dev_loc"], tab["dev_scale"], tab["global_dev"])
-        dev_eff = z_space_shrink(dev, d_user, cfg["alpha_dev"] * lam, loc, scale, stats[:, 1], stats[:, 2])
+        dev_eff = z_space_shrink(dev, d_user, alpha_dev * lam, loc, scale, stats[:, 1], stats[:, 2])
         loc, scale = role_reference(tab["nll_loc"], tab["nll_scale"], tab["global_nll"])
         # Unseen action class: the action head is skipped, so the user's NLL reference would not match.
-        weight_nll = cfg["alpha_nll"] * lam * np.where(np.asarray(unseen, dtype=bool), 0.0, 1.0)
+        weight_nll = alpha_nll * lam * np.where(np.asarray(unseen, dtype=bool), 0.0, 1.0)
         risk = z_space_shrink(risk, risk, weight_nll, loc, scale, stats[:, 3], stats[:, 4])
         return risk, dev_eff / np.maximum(ref_dev, 1e-6)
 

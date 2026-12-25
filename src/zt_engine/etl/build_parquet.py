@@ -222,8 +222,13 @@ def build_all_parquets(config: dict[str, Any], *, base_dir: str | Path = ".") ->
     # Each chunk is categorised as it arrives: it then holds one string object per distinct value
     # instead of one per cell (the 4,000-user stream has ~7M cells per column), which is what keeps
     # the accumulated stream small enough for a 16 GB ETL machine.
+    use_canary_metadata = bool(
+        config.get("context", {}).get("use_canary_metadata", raw_cfg.get("use_canary_metadata", True))
+    )
     chunks = []
-    for chunk in iter_cert_canonical_chunks(base / raw_cfg["cert_r52_dir"], dataset_tag=dataset_tag):
+    for chunk in iter_cert_canonical_chunks(
+        base / raw_cfg["cert_r52_dir"], dataset_tag=dataset_tag, use_canary_metadata=use_canary_metadata
+    ):
         for col in string_cols:
             chunk[col] = chunk[col].astype("category")
         chunks.append(chunk)

@@ -1,0 +1,128 @@
+# RCAD Pure Paper Configuration — CERT r6.2 (Full 4,000 Users + Full SPEDIA)
+# Strictly identical algorithm hyperparameters to `paper_rcad_r52.yaml` (zero r6.2-specific tuning).
+# Strips decoy/canary metadata, strips SA-ZT own-host read-only guard (100% pure threshold),
+# strips logoff residual carry branch, and uses zero-dilution `tail_pool` multi-channel fusion.
+project:
+  name: "rcad-paper-r62"
+  device: "auto"
+  seed: 42
+
+raw_data:
+  cert_r52_dir: "datasets/cert_r6.2"
+  cert_dataset_tag: "6.2"
+  spedia_csv: "datasets/spedia/logs_SPEDIA.csv"
+
+processed_data:
+  cert_parquet: "data/processed_r62/cert_r62_canonical.parquet"
+  cert_full_parquet: "data/processed_r62/cert_r62_canonical.parquet"
+  spedia_parquet: "data/processed_r62/spedia_canonical.parquet"
+  vocab_maps_json: "data/processed_r62/vocab_and_maps.json"
+  etl_audit_json: "data/processed_r62/etl_audit_report.json"
+
+mvp_sampling:
+  total_users: 4000
+  include_all_insiders: true
+  benign_users: 3995
+  preserve_supervisors: true
+
+split:
+  train: ["2010-01-01", "2010-05-31"]
+  val: ["2010-06-01", "2010-07-31"]
+  test: ["2010-08-01", "2011-05-31"]
+  unseen_user_ratio: 0.10
+
+models:
+  dedicated_owner_threshold: 0.60
+  m3_behavior:
+    enabled: true
+    backbone: "dual_gcn_gru"
+    causal_only: true
+    allow_cheat_words: false
+    window_size: 50
+    hidden_dim: 32
+    epochs: 12
+    batch_size: 256
+    steps_per_epoch: 150
+    samples_per_epoch: 38400
+    lr: 0.001
+    bayesian_shrinkage:
+      enabled: true
+      mode: "z_shrink"
+      kappa: 250.0
+      alpha_dev: 0.50
+      alpha_nll: 0.35
+      trim_q: 0.95
+      dev_std_floor: 0.55
+      nll_std_floor: 0.60
+      min_user_events: 50
+  m5_context:
+    max_samples: 16384
+    user_shift_prior: 300.0
+    tail_start: 2.0
+    tail_slope: 0.40
+  m6_joint:
+    enabled: true
+    use_random_proj: false
+    n_raw_trees: 96
+    n_proj_groups: 4
+    trees_per_proj: 8
+    max_samples: 16384
+    weight: 1.25
+    corroboration_p: 0.20
+
+context:
+  owner_fit_scope: "full_train"
+  # Paper-clean protocol: never inject decoy_file.csv metadata into asset_id or asset_sensitivity.
+  use_canary_metadata: false
+
+fusion:
+  # Truncated Excess Log-Survival Pooling (L_q tail norm, zero dilution from routine channels).
+  mode: "tail_pool"
+  tail_mass: 0.01
+  salience_beta: 0.5
+  tail_pool_tau0: 0.10
+  tail_pool_q: 2.0
+  tail_pool_eta_min: 0.50
+  tail_pool_corrob_scale: 1.0
+  weights:
+    m1_identity: 0.60
+    m2_device: 1.00
+    m3_behavior: 1.00
+    m4_permission: 0.80
+    m5_context: 1.00
+    m6_joint: 1.25
+
+session_risk:
+  enabled: true
+  half_life_sec: 900.0
+  carry_weight: 0.20
+  reset_gap_sec: 14400.0
+  mild_fpr: 0.003
+  # Paper-clean protocol: disable specialized logoff residual carry tied to sup_host.
+  logoff_residual_carry: false
+
+training:
+  purge_train_malicious: false
+
+evaluation:
+  run_ablation_b: false
+
+policy:
+  # Paper-clean protocol: pure threshold (100% guard off, no SA-ZT gateway step-up downgrade).
+  own_host_readonly_step_up: false
+  inactive_offhours_usb_no_step_up: false
+
+hard_gates:
+  max_benign_val_rate: 0.0005
+
+calibration:
+  target_val_fpr: 0.01
+  step_up_fpr: 0.05
+  mask_fpr: 0.10
+
+zero_shot:
+  target_alert_budgets: [0.01, 0.05]
+
+outputs:
+  dir: "outputs/paper_rcad_r62"
+  checkpoints_dir: "checkpoints/paper_rcad_r62"
