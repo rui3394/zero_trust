@@ -972,6 +972,24 @@ def run_lanl_evaluation(
     print(f"[lanl-eval] Operational cohorts fitted on Train: {inferrer.cohort_summary}", flush=True)
 
     # 2) Fit strictly causal LANL state on Train (0-35h)
+    def _load_proc_day(day_idx: int) -> dict[tuple[int, int, int], int] | None:
+        if not with_proc:
+            return None
+        p = work_dir / "proc_hourly" / f"proc_day_{day_idx:02d}.parquet"
+        if not p.exists():
+            return {}
+        pdf = pq.read_table(p).to_pandas()
+        return {
+            (int(hb), int(u), int(h)): int(c)
+            for hb, u, h, c in zip(pdf["hour_bin"], pdf["user_id"], pdf["host_id"], pdf["proc_starts"])
+        }
+
+    init_proc_map: dict[tuple[int, int, int], int] | None = None
+    if with_proc:
+        init_proc_map = {}
+        init_proc_map.update(_load_proc_day(0) or {})
+        init_proc_map.update(_load_proc_day(1) or {})
+
     # Build causal Train feature matrix by warming a temporary state on the first 17.5h and
     # extracting features on 17.5-35h (so models see authentic unseen-user & novel-edge variance!).
     warm_cut = DEFAULT_TRAIN_END_SEC // 2
@@ -979,30 +997,18 @@ def run_lanl_evaluation(
     fit_df = train_df[train_df["time"] >= warm_cut]
     if len(warm_df) >= 200 and len(fit_df) >= 200:
         state_warm = LANLCausalState(n_users, n_hosts, n_auth, n_logon, cohort_ids, len(cohort_names)).fit_train(warm_df)
-        X_train, aux_train = state_warm.extract_features(fit_df)
+        X_train, aux_train = state_warm.extract_features(fit_df, proc_map=init_proc_map)
         del state_warm
     else:
         state_tmp = LANLCausalState(n_users, n_hosts, n_auth, n_logon, cohort_ids, len(cohort_names)).fit_train(train_df)
-        X_train, aux_train = state_tmp.extract_features(train_df)
+        X_train, aux_train = state_tmp.extract_features(train_df, proc_map=init_proc_map)
         del state_tmp
 
     state_frozen = LANLCausalState(n_users, n_hosts, n_auth, n_logon, cohort_ids, len(cohort_names)).fit_train(train_df)
     state_online = LANLCausalState(n_users, n_hosts, n_auth, n_logon, cohort_ids, len(cohort_names)).fit_train(train_df)
     seen_in_train_mask = state_frozen.seen_in_train.copy()
 
-    def _load_proc_day(day_idx: int) -> dict[tuple[int, int, int], int] | None:
-        if not with_proc:
-            return None
-        p = work_dir / "proc_hourly" / f"proc_day_{day_idx:02d}.parquet"
-        if not p.exists():
-            return None
-        pdf = pq.read_table(p).to_pandas()
-        return {
-            (int(hb), int(u), int(h)): int(c)
-            for hb, u, h, c in zip(pdf["hour_bin"], pdf["user_id"], pdf["host_id"], pdf["proc_starts"])
-        }
-
-    X_val, aux_val = state_frozen.extract_features(val_df)
+    X_val, aux_val = state_frozen.extract_features(val_df, proc_map=init_proc_map)
 
     # 3) Fit all baselines + RCAD strictly on Train (0-35h) and freeze Val thresholds (35-41.91h)
     rng = np.random.RandomState(seed)
