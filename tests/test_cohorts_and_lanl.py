@@ -139,7 +139,7 @@ def test_lanl_streaming_etl_and_eval_end_to_end_synthetic(tmp_path: Path) -> Non
     from run_lanl2015_graph_baselines import run_lanl_graph_baselines
 
     gnn_report = run_lanl_graph_baselines(work_dir, out_dir, epochs=2, seed=42)
-    for m_name in ("euler_ndss22", "argus_auth_sp24"):
+    for m_name in ("euler_ndss22", "argus_auth_sp24", "vgrnn_neurips19", "pikachu_asiaccs22", "anomal_e_tifs22"):
         assert m_name in gnn_report["methods"], m_name
         roc = gnn_report["methods"][m_name]["full_58d_dup_yes"]["roc_auc"]
         assert np.isfinite(roc) and 0.0 <= roc <= 1.0, (m_name, roc)
