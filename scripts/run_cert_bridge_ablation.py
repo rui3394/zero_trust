@@ -170,16 +170,12 @@ def run_bridge_suite(
             from zt_engine.pipeline import held_out_users
 
             train_end = pd.Timestamp(cfg["split"]["train"][1]) + pd.Timedelta(days=1)
-            unseen_set = held_out_users(
-                stream,
-                ratio=float(cfg["split"].get("unseen_user_ratio", 0.10)),
-                seed=int(cfg["project"]["seed"]),
-            )
+            unseen_set = held_out_users(stream, cfg)
             train_slice = stream[(stream["timestamp"] < train_end) & (~stream["subject_id"].astype(str).isin(unseen_set))]
             inferrer = OperationalCohortInferrer(seed=int(cfg["project"]["seed"])).fit(train_slice)
             stream = inferrer.apply_to_frame(stream)
             # Also hide supervisor hierarchy to make it a true no-HR-directory test.
-            stream["subject_supervisor_id"] = ""
+            stream["subject_supervisor_id"] = pd.Series("", index=stream.index, dtype="object")
             # Compute agreement between inferred privileged cohort and true ITAdmin (eval-only diagnostic).
             if "eval_is_itadmin" in stream.columns:
                 u_truth = stream.groupby("subject_id", observed=True)["eval_is_itadmin"].first()
@@ -195,8 +191,8 @@ def run_bridge_suite(
             extra["cohort_summary"] = inferrer.cohort_summary
             prepared = prepare_cert(stream, cfg, topology_source=None)
         elif tag == "no_role":
-            stream["subject_role_tier"] = RoleTier.OTHER.value
-            stream["subject_supervisor_id"] = ""
+            stream["subject_role_tier"] = pd.Series(RoleTier.OTHER.value, index=stream.index, dtype="object")
+            stream["subject_supervisor_id"] = pd.Series("", index=stream.index, dtype="object")
             prepared = prepare_cert(stream, cfg, topology_source=None)
         elif tag == "auth_only":
             # Silence M2 (USB) & M4 (File/Asset) via zero fusion weight (zero-dilution `tail_pool`)
