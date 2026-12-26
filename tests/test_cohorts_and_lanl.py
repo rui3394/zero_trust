@@ -135,3 +135,12 @@ def test_lanl_streaming_etl_and_eval_end_to_end_synthetic(tmp_path: Path) -> Non
     # RCAD should strongly detect the lateral-movement credential-switch burst on unseen hosts.
     assert report["methods"]["rcad_frozen_41h"]["full_58d_dup_yes"]["roc_auc"] > 0.90
     assert (out_dir / "lanl2015_results_auth_only.md").exists()
+
+    from run_lanl2015_graph_baselines import run_lanl_graph_baselines
+
+    gnn_report = run_lanl_graph_baselines(work_dir, out_dir, epochs=2, seed=42)
+    for m_name in ("euler_ndss22", "argus_auth_sp24"):
+        assert m_name in gnn_report["methods"], m_name
+        roc = gnn_report["methods"][m_name]["full_58d_dup_yes"]["roc_auc"]
+        assert np.isfinite(roc) and 0.0 <= roc <= 1.0, (m_name, roc)
+    assert (out_dir / "lanl2015_full_comparison.md").exists()
