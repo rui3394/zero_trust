@@ -34,6 +34,7 @@ import argparse
 import gc
 import json
 import math
+import os
 import sys
 import time
 from collections import defaultdict
@@ -64,6 +65,13 @@ from zt_engine.etl.lanl_adapter import (  # noqa: E402
     build_lanl_proc_hourly,
 )
 from zt_engine.schema import RoleTier  # noqa: E402
+
+
+def _if_jobs() -> int:
+    raw = os.environ.get("ZT_IF_JOBS") or os.environ.get("OMP_NUM_THREADS")
+    if raw and raw.isdigit() and int(raw) > 0:
+        return int(raw)
+    return min(16, os.cpu_count() or 1)
 
 
 # ---------------------------------------------------------------------------
@@ -629,13 +637,13 @@ class LANLRCADModel:
 
         # M6 Role-bucketed joint IsolationForest (one forest per operational cohort with >= 256 rows)
         g_idx = rng.choice(len(Xs), size=min(len(Xs), 65_536), replace=False)
-        self.global_if = IsolationForest(n_estimators=96, max_samples=min(8192, len(g_idx)), random_state=self.seed, n_jobs=-1).fit(Xs[g_idx])
+        self.global_if = IsolationForest(n_estimators=96, max_samples=min(8192, len(g_idx)), random_state=self.seed, n_jobs=_if_jobs()).fit(Xs[g_idx])
         self.if_ref_global = np.sort(self.global_if.score_samples(Xs[g_idx]))
         for c in range(self.n_cohorts):
             c_rows = np.flatnonzero(co_sub == c)
             if len(c_rows) >= 256:
                 take = rng.choice(c_rows, size=min(len(c_rows), 65_536), replace=False)
-                clf = IsolationForest(n_estimators=96, max_samples=min(8192, len(take)), random_state=self.seed + 17 * (c + 1), n_jobs=-1).fit(Xs[take])
+                clf = IsolationForest(n_estimators=96, max_samples=min(8192, len(take)), random_state=self.seed + 17 * (c + 1), n_jobs=_if_jobs()).fit(Xs[take])
                 self.cohort_if[c] = clf
                 self.if_ref[c] = np.sort(clf.score_samples(Xs[take]))
 
@@ -831,7 +839,7 @@ def run_lanl_evaluation(
 
     # Baseline 2: IsolationForest (AuthBench)
     if_idx = rng.choice(len(Xs_tr), size=min(len(Xs_tr), 65_536), replace=False)
-    global_if = IsolationForest(n_estimators=100, max_samples=min(8192, len(if_idx)), random_state=seed, n_jobs=-1).fit(Xs_tr[if_idx])
+    global_if = IsolationForest(n_estimators=100, max_samples=min(8192, len(if_idx)), random_state=seed, n_jobs=_if_jobs()).fit(Xs_tr[if_idx])
     def score_if(X: np.ndarray) -> np.ndarray:
         return -global_if.score_samples(base_scaler.transform(X))
 
@@ -866,7 +874,7 @@ def run_lanl_evaluation(
         rows_c = np.flatnonzero(co_tr_sub == c)
         if len(rows_c) >= 256:
             take = rng.choice(rows_c, size=min(len(rows_c), 65_536), replace=False)
-            role_ifs[c] = IsolationForest(n_estimators=100, max_samples=min(8192, len(take)), random_state=seed + c, n_jobs=-1).fit(Xs_tr[take])
+            role_ifs[c] = IsolationForest(n_estimators=100, max_samples=min(8192, len(take)), random_state=seed + c, n_jobs=_if_jobs()).fit(Xs_tr[take])
     def score_role_if(X: np.ndarray, co: np.ndarray) -> np.ndarray:
         Xs = base_scaler.transform(X)
         out = np.empty(len(Xs), dtype=np.float64)
