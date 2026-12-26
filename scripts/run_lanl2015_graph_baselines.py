@@ -304,7 +304,7 @@ class PikachuDynamicWalkGRU(nn.Module):
         return F.relu(self.walk_proj(torch.cat([x0, x1, x2], dim=1)))
 
     def step(self, rw_adj: torch.Tensor, node_feat: torch.Tensor, prev_h: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        w = self.walk_embed(rw_adj, node_feat)
+        w = F.layer_norm(self.walk_embed(rw_adj, node_feat), (self.hidden,))
         next_h = self.gru(w, prev_h)
         recon_loss = F.mse_loss(self.ae_dec(next_h), w.detach())
         return next_h, recon_loss
@@ -524,9 +524,9 @@ def run_lanl_graph_baselines(
     pikachu.train()
     for ep in range(epochs):
         h_s = torch.zeros((n_hosts, pikachu.hidden), dtype=torch.float32)
+        prev_rec = torch.tensor(0.0)
         tot_l, steps = 0.0, 0
         for s_idx, (_adj, rw_adj, nf, _ne, u_sh, u_dh, _ea) in enumerate(tr_snaps):
-            next_h, rec_l = pikachu.step(rw_adj, nf, h_s.detach())
             if s_idx > 0 and len(u_sh) > 0:
                 p_sh, p_dh, n_sh, n_dh = _sample_neg_edges(u_sh, u_dh, n_hosts, rng)
                 pos_l = pikachu.edge_logits(h_s, torch.from_numpy(p_sh), torch.from_numpy(p_dh))
@@ -534,14 +534,14 @@ def run_lanl_graph_baselines(
                 loss = (
                     F.binary_cross_entropy_with_logits(pos_l, torch.ones_like(pos_l))
                     + F.binary_cross_entropy_with_logits(neg_l, torch.zeros_like(neg_l))
-                    + 0.25 * rec_l
+                    + 0.05 * prev_rec
                 )
                 opt_p.zero_grad()
                 loss.backward()
                 opt_p.step()
                 tot_l += float(loss.item())
                 steps += 1
-            h_s = next_h.detach()
+            h_s, prev_rec = pikachu.step(rw_adj, nf, h_s.detach())
         if (ep + 1) in (1, epochs):
             print(f"  [Pikachu] epoch {ep+1:2d}/{epochs} | loss={tot_l/max(steps,1):.4f} | {time.perf_counter()-t_m:.1f}s", flush=True)
     pikachu.eval()
