@@ -52,22 +52,18 @@ def _eval_summary(pipe: TrustPipeline, prepared: Any, *, label: str, extra: dict
     ben = ~y
 
     # Pure ML risk (RCAD-ML, zero hard gates) + Full risk (RCAD-Full)
-    from zt_engine.engine.gates import gate_rank_tier
     from zt_engine.eval.metrics import compute_low_fpr_metrics
 
-    risk_ml = 1.0 - sub["effective_trust"].to_numpy(dtype=np.float64)
-    tier = gate_rank_tier(sub["gate_reason"].to_numpy(), pipe.gate_val_rates)
-    risk_full = tier + risk_ml
+    risk_ml = 1.0 - sub["trust_session"].to_numpy(dtype=np.float64)
+    risk_full = sub["risk_rank"].to_numpy(dtype=np.float64)
 
     ml_m = compute_low_fpr_metrics(y, risk_ml)
     full_m = compute_low_fpr_metrics(y, risk_full)
 
-    # Operating point decisions (val-calibrated 1% FPR threshold)
-    op_thr_ml = float(pipe.thresholds.get("block_risk_ml", pipe.thresholds.get("block", 0.5)))
-    # Use the pipeline's actual `decision == "block"` for Full, and calibrated ML threshold for ML.
+    # Operating point decisions (val-calibrated 1% FPR threshold on pure ML score)
     val_idx = prepared.splits.val.index.to_numpy()
     val_ben = ~prepared.splits.val["eval_is_malicious_event"].to_numpy(dtype=bool)
-    val_ml_risk = (1.0 - scored["effective_trust"].to_numpy(dtype=np.float64))[val_idx][val_ben]
+    val_ml_risk = (1.0 - scored["trust_session"].to_numpy(dtype=np.float64))[val_idx][val_ben]
     thr_ml_1pct = float(np.quantile(val_ml_risk, 0.99)) if len(val_ml_risk) else 0.5
     flagged_ml = risk_ml >= thr_ml_1pct
 
@@ -204,9 +200,10 @@ def run_bridge_suite(
             prepared = prepare_cert(stream, cfg, topology_source=None)
         elif tag == "auth_only":
             # Silence M2 (USB) & M4 (File/Asset) via zero fusion weight (zero-dilution `tail_pool`)
-            # and neutralize USB/file features while keeping the exact same test events for apples-to-apples comparison.
-            cfg["fusion"]["weights"]["m2_device"] = 0.0
-            cfg["fusion"]["weights"]["m4_permission"] = 0.0
+            # while keeping the exact same test events for apples-to-apples comparison.
+            w_cfg = cfg.setdefault("fusion", {}).setdefault("weights", {})
+            w_cfg["m2_device"] = 0.0
+            w_cfg["m4_permission"] = 0.0
             prepared = prepare_cert(stream, cfg, topology_source=topo_raw)
         elif tag in ("unseen_30pct", "unseen_50pct"):
             cfg["split"]["unseen_user_ratio"] = 0.30 if tag == "unseen_30pct" else 0.50
