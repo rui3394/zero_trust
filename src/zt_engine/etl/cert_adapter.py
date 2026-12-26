@@ -382,13 +382,18 @@ def iter_cert_canonical_chunks(
     cert_dir = Path(cert_dir)
     insiders, malicious_ids = load_cert_answers(cert_dir / "answers", dataset_tag=dataset_tag)
     ldap_lookup = build_ldap_lookup(load_point_in_time_ldap(cert_dir / "LDAP"))
-    decoys = set(pd.read_csv(cert_dir / "decoy_file.csv")["decoy_filename"])
+    decoy_path = cert_dir / "decoy_file.csv"
+    decoys = set(pd.read_csv(decoy_path)["decoy_filename"]) if decoy_path.is_file() else set()
     selected = None if selected_users is None else set(selected_users)
 
     for source in ("logon", "device", "file"):
+        csv_path = cert_dir / f"{source}.csv"
+        header_cols = set(pd.read_csv(csv_path, nrows=0).columns)
+        r42_file_schema = source == "file" and "activity" not in header_cols
+        usecols = ["id", "date", "user", "pc", "filename"] if r42_file_schema else SOURCE_COLUMNS[source]
         reader = pd.read_csv(
-            cert_dir / f"{source}.csv",
-            usecols=SOURCE_COLUMNS[source],
+            csv_path,
+            usecols=usecols,
             dtype={"id": str, "user": str, "pc": str},
             chunksize=chunksize,
         )
@@ -406,8 +411,8 @@ def iter_cert_canonical_chunks(
                     "source_type": source,
                 }
             )
-            activity = raw["activity"]
             if source == "logon":
+                activity = raw["activity"]
                 out["action_canonical"] = activity.map(
                     {"Logon": ActionCanonical.LOGON.value, "Logoff": ActionCanonical.LOGOFF.value}
                 )
@@ -415,6 +420,7 @@ def iter_cert_canonical_chunks(
                 out["asset_sensitivity"] = AssetSensitivity.C3_LOW
                 out["exfil_channel_flag"] = False
             elif source == "device":
+                activity = raw["activity"]
                 out["action_canonical"] = activity.map(
                     {"Connect": ActionCanonical.DEVICE_EVENT.value, "Disconnect": ActionCanonical.DEVICE_EVENT.value}
                 )
@@ -422,7 +428,15 @@ def iter_cert_canonical_chunks(
                 out["asset_sensitivity"] = AssetSensitivity.C3_LOW
                 out["exfil_channel_flag"] = False
                 out["usb_mounted"] = activity.eq("Connect").to_numpy()
+            elif r42_file_schema:
+                # CERT r4.2 `file.csv` has no `activity`/`to_removable_media` columns: per r4.2 readme,
+                # every entry represents a file copy to a removable media device.
+                activity = pd.Series("File Copy", index=raw.index)
+                out["action_canonical"] = ActionCanonical.FILE_WRITE.value
+                out["exfil_channel_flag"] = True
+                out["eval_is_decoy_hit"] = False
             else:
+                activity = raw["activity"]
                 out["action_canonical"] = activity.map(FILE_ACTIONS)
                 out["exfil_channel_flag"] = raw["to_removable_media"].astype(bool).to_numpy()
                 out["eval_is_decoy_hit"] = raw["filename"].isin(decoys).to_numpy()
@@ -440,7 +454,10 @@ def iter_cert_canonical_chunks(
                 ext = filename.str.rsplit(".", n=1).str[-1].str.lower()
                 ext = ext.where(filename.str.contains(r"\.", regex=True), "none")
                 decoy = out["eval_is_decoy_hit"].to_numpy()
-                removable = filename.str.lower().str.startswith(REMOVABLE_DRIVE).to_numpy()
+                if r42_file_schema:
+                    removable = np.ones(len(out), dtype=bool)
+                else:
+                    removable = filename.str.lower().str.startswith(REMOVABLE_DRIVE).to_numpy()
                 if use_canary_metadata:
                     kind = np.where(decoy, "decoy", np.where(removable, "removable", "local"))
                 else:

@@ -496,3 +496,64 @@ def test_a100_paper_suite_dry_run() -> None:
     assert len(stage1_runs) == 8, stage1_runs
     # Stage 4 adversarial covers both r52 and r62.
     assert "stage4_adversarial_r52" in proc.stdout and "stage4_adversarial_r62" in proc.stdout
+
+
+def test_cert_r42_adapter_handles_no_activity_and_no_decoy_file(tmp_path: Path) -> None:
+    """CERT r4.2 adapter: handles 6-col `file.csv` (no activity/to_removable_media) and absent `decoy_file.csv`."""
+    from zt_engine.etl.cert_adapter import iter_cert_canonical_chunks
+
+    (tmp_path / "LDAP").mkdir()
+    (tmp_path / "answers" / "r4.2-1").mkdir(parents=True)
+    pd.DataFrame(
+        [
+            {
+                "employee_name": "Alice Smith",
+                "user_id": "ALS0001",
+                "email": "ALS0001@dtaa.com",
+                "role": "ComputerProgrammer",
+                "business_unit": "1",
+                "functional_unit": "2 - ResearchAndEngineering",
+                "department": "2 - SoftwareManagement",
+                "team": "3 - Software",
+                "supervisor": "",
+            }
+        ]
+    ).to_csv(tmp_path / "LDAP" / "2010-01.csv", index=False)
+    pd.DataFrame(
+        [
+            {
+                "dataset": "4.2",
+                "scenario": 1,
+                "details": "r4.2-1-ALS0001.csv",
+                "user": "ALS0001",
+                "start": "01/02/2010 07:00:00",
+                "end": "01/02/2010 08:00:00",
+            }
+        ]
+    ).to_csv(tmp_path / "answers" / "insiders.csv", index=False)
+    (tmp_path / "answers" / "r4.2-1" / "r4.2-1-ALS0001.csv").write_text(
+        "file,{F1},01/02/2010 07:23:14,ALS0001,PC-0001,secret.doc,content\n", encoding="utf-8"
+    )
+    pd.DataFrame([{"id": "{L1}", "date": "01/02/2010 07:00:00", "user": "ALS0001", "pc": "PC-0001", "activity": "Logon"}]).to_csv(
+        tmp_path / "logon.csv", index=False
+    )
+    pd.DataFrame([{"id": "{D1}", "date": "01/02/2010 07:21:00", "user": "ALS0001", "pc": "PC-0001", "activity": "Connect"}]).to_csv(
+        tmp_path / "device.csv", index=False
+    )
+    # r4.2 file.csv: no `activity`, `to_removable_media`, or `from_removable_media` columns, and no `decoy_file.csv`.
+    pd.DataFrame(
+        [{"id": "{F1}", "date": "01/02/2010 07:23:14", "user": "ALS0001", "pc": "PC-0001", "filename": "secret.doc", "content": "hex words"}]
+    ).to_csv(tmp_path / "file.csv", index=False)
+
+    chunks = list(iter_cert_canonical_chunks(tmp_path, dataset_tag="4.2", use_canary_metadata=False))
+    df = pd.concat(chunks, ignore_index=True)
+    assert len(df) == 3
+    frow = df[df["source_type"] == "file"].iloc[0]
+    assert frow["action_canonical"] == "File_Write"
+    assert bool(frow["exfil_channel_flag"]) is True
+    assert str(frow["asset_id"]).startswith("removable|2 - ResearchAndEngineering|doc")
+    from zt_engine.schema import AssetSensitivity
+
+    assert int(frow["asset_sensitivity"]) == int(AssetSensitivity.C1_HIGH)  # C1_HIGH for R&D
+    assert bool(frow["eval_is_malicious_event"]) is True
+    assert bool(frow["eval_is_decoy_hit"]) is False

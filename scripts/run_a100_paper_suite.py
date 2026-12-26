@@ -30,6 +30,7 @@ if str(ROOT / "src") not in sys.path:
     sys.path.insert(0, str(ROOT / "src"))
 
 PAPER_CONFIGS = {
+    "r42": "configs/paper_rcad_r42.yaml",
     "r52": "configs/paper_rcad_r52.yaml",
     "r62": "configs/paper_rcad_r62.yaml",
 }
