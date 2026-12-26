@@ -555,6 +555,9 @@ class LANLCausalState:
             "eb_ud_surp": eb_ud_surp,
             "eb_sd_surp": eb_sd_surp,
             "eb_us_surp": eb_us_surp,
+            "coh_dst_surp": -np.log(np.maximum(p_dst_c, 1e-12)),
+            "u_tot": u_tot,
+            "sh_tot": sh_tot,
             "dst_pop": dst_pop,
             "user_switch": user_switch,
             "cross_dom": cross_dom,
@@ -611,23 +614,27 @@ class LANLRCADModel:
         self.cohort_std = np.ones(n_cohorts, dtype=np.float64)
         self.m1_med = np.zeros(n_cohorts, dtype=np.float64)
         self.m1_std = np.ones(n_cohorts, dtype=np.float64)
-        self.m5_med = np.zeros(n_cohorts, dtype=np.float64)
-        self.m5_std = np.ones(n_cohorts, dtype=np.float64)
-        self.val_max_z5: float = 5.0
+        self.m5_coh_med = np.zeros(n_cohorts, dtype=np.float64)
+        self.m5_coh_std = np.ones(n_cohorts, dtype=np.float64)
+        self.m5_usr_med = np.zeros(n_cohorts, dtype=np.float64)
+        self.m5_usr_std = np.ones(n_cohorts, dtype=np.float64)
+        self.m5_sh_med = np.zeros(n_cohorts, dtype=np.float64)
+        self.m5_sh_std = np.ones(n_cohorts, dtype=np.float64)
+        self.m6_med = np.zeros(n_cohorts, dtype=np.float64)
+        self.m6_std = np.ones(n_cohorts, dtype=np.float64)
+        self.val_max_z: float = 5.0
         self.user_med: dict[int, float] = {}
         self.user_std: dict[int, float] = {}
         self.user_n: dict[int, int] = {}
 
         self.cohort_if: dict[int, IsolationForest] = {}
         self.global_if: IsolationForest | None = None
-        self.if_ref: dict[int, np.ndarray] = {}
-        self.if_ref_global: np.ndarray = np.array([0.0])
 
         self.fusion = TailRiskFusion(
             names=("m1_identity", "m3_behavior", "m5_context", "m6_joint"),
             modes=("tail_pool",),
             fixed_mode="tail_pool",
-            weights={"m1_identity": 0.60, "m3_behavior": 0.85, "m5_context": 1.35, "m6_joint": 1.15},
+            weights={"m1_identity": 0.50, "m3_behavior": 0.70, "m5_context": 1.10, "m6_joint": 1.50},
             tail_pool_tau0=0.05,
             tail_pool_q=2.0,
             tail_pool_eta_min=0.50,
@@ -653,16 +660,20 @@ class LANLRCADModel:
         other.cohort_std = self.cohort_std
         other.m1_med = self.m1_med
         other.m1_std = self.m1_std
-        other.m5_med = self.m5_med
-        other.m5_std = self.m5_std
-        other.val_max_z5 = self.val_max_z5
+        other.m5_coh_med = self.m5_coh_med
+        other.m5_coh_std = self.m5_coh_std
+        other.m5_usr_med = self.m5_usr_med
+        other.m5_usr_std = self.m5_usr_std
+        other.m5_sh_med = self.m5_sh_med
+        other.m5_sh_std = self.m5_sh_std
+        other.m6_med = self.m6_med
+        other.m6_std = self.m6_std
+        other.val_max_z = self.val_max_z
         other.user_med = self.user_med
         other.user_std = self.user_std
         other.user_n = self.user_n
         other.cohort_if = self.cohort_if
         other.global_if = self.global_if
-        other.if_ref = self.if_ref
-        other.if_ref_global = self.if_ref_global
         other.fusion = self.fusion
         other.mild_thr_h = self.mild_thr_h
         return other
@@ -672,14 +683,8 @@ class LANLRCADModel:
         return 0.45 * aux["auth_surp"] + 0.35 * aux["logon_surp"] + 1.2 * aux["user_switch"] + 1.0 * aux["is_fail"] + 0.6 * aux["cross_dom"]
 
     @staticmethod
-    def _m5_raw(aux: dict[str, np.ndarray]) -> np.ndarray:
-        return (
-            0.50 * aux["eb_ud_surp"]
-            + 0.45 * aux["eb_sd_surp"]
-            + 0.25 * aux["eb_us_surp"]
-            + 0.15 * aux["hour_surp"]
-            + 0.10 * aux["burst_1h"]
-        )
+    def _m5_usr_raw(aux: dict[str, np.ndarray]) -> np.ndarray:
+        return 0.55 * aux["eb_ud_surp"] + 0.25 * aux["eb_us_surp"] + 0.12 * aux["hour_surp"] + 0.08 * aux["burst_1h"]
 
     def fit(self, X_train: np.ndarray, aux_train: dict[str, np.ndarray], X_val: np.ndarray, aux_val: dict[str, np.ndarray]) -> LANLRCADModel:
         rng = np.random.RandomState(self.seed)
@@ -688,10 +693,14 @@ class LANLRCADModel:
         Xs = self.scaler.fit_transform(X_train[idx])
         self.pca_beh.fit(Xs)
 
-        # Cohort-level robust calibration for M1, M3, M5 strictly on Train
+        # Cohort-level robust calibration for M1, M3, M5 (decoupled cohort vs seen-user vs src-host) strictly on Train
         beh_err = self._behavior_err(X_train[idx])
         m1_tr = self._m1_raw(aux_train)[idx]
-        m5_tr = self._m5_raw(aux_train)[idx]
+        m5_coh_tr = aux_train["coh_dst_surp"][idx]
+        m5_usr_tr = self._m5_usr_raw(aux_train)[idx]
+        m5_sh_tr = aux_train["eb_sd_surp"][idx]
+        u_seen_tr = aux_train["u_tot"][idx] > 0.0
+        sh_seen_tr = aux_train["sh_tot"][idx] > 0.0
         co_sub = aux_train["cohort"][idx]
         su_sub = aux_train["su"][idx]
         for c in range(self.n_cohorts):
@@ -700,12 +709,22 @@ class LANLRCADModel:
                 for vals, med_arr, std_arr in (
                     (beh_err[m], self.cohort_med, self.cohort_std),
                     (m1_tr[m], self.m1_med, self.m1_std),
-                    (m5_tr[m], self.m5_med, self.m5_std),
+                    (m5_coh_tr[m], self.m5_coh_med, self.m5_coh_std),
                 ):
                     med = float(np.median(vals))
                     mad = float(np.median(np.abs(vals - med))) * 1.4826
                     med_arr[c] = med
                     std_arr[c] = max(mad, 0.25)
+                mu = m & u_seen_tr
+                vals_u = m5_usr_tr[mu] if np.sum(mu) >= 16 else m5_usr_tr[m]
+                med_u = float(np.median(vals_u))
+                self.m5_usr_med[c] = med_u
+                self.m5_usr_std[c] = max(float(np.median(np.abs(vals_u - med_u))) * 1.4826, 0.25)
+                ms = m & sh_seen_tr
+                vals_s = m5_sh_tr[ms] if np.sum(ms) >= 16 else m5_sh_tr[m]
+                med_s = float(np.median(vals_s))
+                self.m5_sh_med[c] = med_s
+                self.m5_sh_std[c] = max(float(np.median(np.abs(vals_s - med_s))) * 1.4826, 0.25)
 
         df_u = pd.DataFrame({"u": su_sub, "e": beh_err})
         for u, grp in df_u.groupby("u", sort=False):
@@ -720,26 +739,33 @@ class LANLRCADModel:
                     self.user_std[int(u)] = max(mad, 0.05)
                     self.user_n[int(u)] = int(len(arr))
 
-        # M6 Role-bucketed joint IsolationForest (64 trees per cohort for fast streaming)
+        # M6 Role-bucketed joint IsolationForest with continuous per-cohort Z calibration (no 65k rank ceiling!)
         g_idx = rng.choice(len(Xs), size=min(len(Xs), 65_536), replace=False)
         self.global_if = IsolationForest(n_estimators=64, max_samples=min(8192, len(g_idx)), random_state=self.seed, n_jobs=_if_jobs()).fit(Xs[g_idx])
-        self.if_ref_global = np.sort(self.global_if.score_samples(Xs[g_idx]))
+        g_anom = -self.global_if.score_samples(Xs[g_idx])
+        g_med = float(np.median(g_anom))
+        g_std = max(float(np.median(np.abs(g_anom - g_med))) * 1.4826, 0.02)
+        self.m6_med[:] = g_med
+        self.m6_std[:] = g_std
         for c in range(self.n_cohorts):
             c_rows = np.flatnonzero(co_sub == c)
             if len(c_rows) >= 256:
                 take = rng.choice(c_rows, size=min(len(c_rows), 65_536), replace=False)
                 clf = IsolationForest(n_estimators=64, max_samples=min(8192, len(take)), random_state=self.seed + 17 * (c + 1), n_jobs=_if_jobs()).fit(Xs[take])
                 self.cohort_if[c] = clf
-                self.if_ref[c] = np.sort(clf.score_samples(Xs[take]))
+                anom_c = -clf.score_samples(Xs[take])
+                med_c = float(np.median(anom_c))
+                self.m6_med[c] = med_c
+                self.m6_std[c] = max(float(np.median(np.abs(anom_c - med_c))) * 1.4826, 0.02)
 
         # Calibrate tail_pool fusion + session mild threshold strictly on Val (35..41.91h, 100% benign)
-        t_val, c_val, z5_val = self._channel_scores(X_val, aux_val)
-        self.val_max_z5 = float(np.quantile(z5_val, 0.9999))
+        t_val, c_val, z_tail_val = self._channel_scores(X_val, aux_val)
+        self.val_max_z = float(np.quantile(z_tail_val, 0.9999))
         benign_val = np.ones(len(t_val), dtype=bool)
         labels_val = np.zeros(len(t_val), dtype=bool)
         self.fusion.fit(t_val, c_val, benign_val, labels_val)
         ungated_val = self.fusion.fuse(t_val, c_val)
-        val_h = -np.log(np.maximum(ungated_val, 1e-30)) + 0.15 * np.maximum(0.0, z5_val - self.val_max_z5)
+        val_h = -np.log(np.maximum(ungated_val, 1e-30)) + 0.35 * np.maximum(0.0, z_tail_val - self.val_max_z)
         self.mild_thr_h = float(np.quantile(val_h, 0.995))
         return self
 
@@ -776,37 +802,42 @@ class LANLRCADModel:
         t3 = 1.0 / (1.0 + np.exp(np.clip((z_eff - 1.5) * 0.45, -20.0, 20.0)))
         c3 = np.full(n, 0.85, dtype=np.float64)
 
-        # M5: cohort-calibrated Dirichlet-Multinomial EB relational surprise (smooth, unclipped tail!)
-        z5 = (self._m5_raw(aux) - self.m5_med[co]) / np.maximum(self.m5_std[co], 0.25)
+        # M5: Empirical-Bayes Z-space shrunk relational surprise:
+        # Unseen users (u_tot=0 -> lam_u=0) smoothly fall back to centered cohort host rarity z_coh (~0),
+        # eliminating cold-start false-alarm blowup while amplifying veteran-user / jump-host rare hops.
+        z5_coh = (aux["coh_dst_surp"] - self.m5_coh_med[co]) / np.maximum(self.m5_coh_std[co], 0.25)
+        z5_usr = (self._m5_usr_raw(aux) - self.m5_usr_med[co]) / np.maximum(self.m5_usr_std[co], 0.25)
+        z5_sh = (aux["eb_sd_surp"] - self.m5_sh_med[co]) / np.maximum(self.m5_sh_std[co], 0.25)
+        lam_u = aux["u_tot"] / (aux["u_tot"] + 20.0)
+        lam_sh = aux["sh_tot"] / (aux["sh_tot"] + 20.0)
+        z5 = (1.0 - lam_u) * z5_coh + lam_u * z5_usr + 0.45 * lam_sh * np.maximum(0.0, z5_sh)
         t5 = 1.0 / (1.0 + np.exp(np.clip((z5 - 1.5) * 0.45, -20.0, 20.0)))
         c5 = np.full(n, 0.90, dtype=np.float64)
 
-        # M6: role-bucketed joint isolation forest (left-tail ECDF quantile per cohort)
+        # M6: role-bucketed joint isolation forest (continuous per-cohort Z score — full tail resolution!)
         Xs = self.scaler.transform(X)
-        q6 = np.ones(n, dtype=np.float64)
+        z6 = np.zeros(n, dtype=np.float64)
         for c in range(self.n_cohorts):
             mask = co == c
             if not np.any(mask):
                 continue
             clf = self.cohort_if.get(c, self.global_if)
-            ref = self.if_ref.get(c, self.if_ref_global)
             assert clf is not None
-            raw_s = clf.score_samples(Xs[mask])
-            ranks = np.searchsorted(ref, raw_s, side="right")
-            q6[mask] = np.clip((ranks + 1.0) / (len(ref) + 1.0), 1e-6, 1.0)
-        depth6 = np.maximum(-np.log10(q6) - 1.0, 0.0)
-        t6 = np.exp(-0.75 * depth6)
-        c6 = np.full(n, 0.80, dtype=np.float64)
+            anom_s = -clf.score_samples(Xs[mask])
+            z6[mask] = (anom_s - self.m6_med[c]) / np.maximum(self.m6_std[c], 0.02)
+        t6 = 1.0 / (1.0 + np.exp(np.clip((z6 - 1.5) * 0.60, -20.0, 20.0)))
+        c6 = np.full(n, 0.90, dtype=np.float64)
 
         trust = np.column_stack([t1, t3, t5, t6])
         conf = np.column_stack([c1, c3, c5, c6])
-        return trust, conf, z5
+        z_tail = np.maximum(z5, z6)
+        return trust, conf, z_tail
 
     def score_chunk(self, X: np.ndarray, aux: dict[str, np.ndarray], *, update_session: bool = True) -> np.ndarray:
-        t_mat, c_mat, z5 = self._channel_scores(X, aux)
+        t_mat, c_mat, z_tail = self._channel_scores(X, aux)
         ungated = self.fusion.fuse(t_mat, c_mat)
         # Unbounded log-hazard score with smooth extreme-tail continuation beyond Val max
-        h_instant = -np.log(np.maximum(ungated, 1e-30)) + 0.15 * np.maximum(0.0, z5 - self.val_max_z5)
+        h_instant = -np.log(np.maximum(ungated, 1e-30)) + 0.35 * np.maximum(0.0, z_tail - self.val_max_z)
         if not update_session:
             return h_instant
 
