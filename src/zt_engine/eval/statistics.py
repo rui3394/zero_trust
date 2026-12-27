@@ -13,6 +13,7 @@ once, and drawing users with replacement only re-weights the already ranked rows
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import math
 from pathlib import Path
 from typing import Any, Mapping
@@ -162,6 +163,7 @@ def paired_user_bootstrap(
     seed: int = 42,
     metrics: tuple[str, ...] = METRICS,
     reference: str | None = None,
+    workers: int = 1,
 ) -> dict[str, dict[str, dict[str, float]]]:
     """Percentile 95% CIs of every metric for every method, and of each method's gap to `reference`.
 
@@ -180,13 +182,33 @@ def paired_user_bootstrap(
     n_users = len(labels)
     rng = np.random.RandomState(seed)
     draws = {name: {m: np.empty(n_resamples) for m in metrics} for name in names}
-    for b in range(n_resamples):
-        multiplicity = np.bincount(rng.randint(0, n_users, size=n_users), minlength=n_users).astype(np.float64)
-        weight = multiplicity[codes]
-        for name in names:
-            values = ranked[name].metrics(weight, fpr_targets) if n_users else {m: float("nan") for m in metrics}
-            for m in metrics:
-                draws[name][m][b] = values[m]
+    if workers > 1 and len(names) > 1 and n_users > 0:
+        # Pre-draw identical user multiplicities so parallel workers match `workers=1` bit-for-bit.
+        mults = np.empty((n_resamples, n_users), dtype=np.uint16)
+        for b in range(n_resamples):
+            mults[b] = np.bincount(rng.randint(0, n_users, size=n_users), minlength=n_users)
+
+        def _eval_one(name: str) -> tuple[str, dict[str, np.ndarray]]:
+            r = ranked[name]
+            local = {m: np.empty(n_resamples) for m in metrics}
+            for b in range(n_resamples):
+                w = mults[b][codes].astype(np.float64)
+                vals = r.metrics(w, fpr_targets)
+                for m in metrics:
+                    local[m][b] = vals[m]
+            return name, local
+
+        with ThreadPoolExecutor(max_workers=min(workers, len(names))) as pool:
+            for name, local in pool.map(_eval_one, names):
+                draws[name] = local
+    else:
+        for b in range(n_resamples):
+            multiplicity = np.bincount(rng.randint(0, n_users, size=n_users), minlength=n_users).astype(np.float64)
+            weight = multiplicity[codes]
+            for name in names:
+                values = ranked[name].metrics(weight, fpr_targets) if n_users else {m: float("nan") for m in metrics}
+                for m in metrics:
+                    draws[name][m][b] = values[m]
     out: dict[str, dict[str, dict[str, float]]] = {}
     for name in names:
         out[name] = {}
@@ -278,7 +300,7 @@ def delong_roc_test(y_true: np.ndarray, score_a: np.ndarray, score_b: np.ndarray
 
 # --------------------------------------------------------------------------- one run, every method
 def significance_report(
-    scores: pd.DataFrame, *, reference: str, n_resamples: int = 1000, seed: int = 42, metrics: tuple[str, ...] = METRICS
+    scores: pd.DataFrame, *, reference: str, n_resamples: int = 1000, seed: int = 42, metrics: tuple[str, ...] = METRICS, workers: int = 1
 ) -> dict[str, Any]:
     """Point values, user-level bootstrap CIs, paired gaps to `reference` and DeLong tests against it.
 
@@ -293,7 +315,7 @@ def significance_report(
     if reference not in methods:
         raise ValueError(f"reference {reference!r} is not a scored method of this frame")
     vectors = {m: scores[m].to_numpy(dtype=np.float64) for m in methods}
-    bootstrap = paired_user_bootstrap(y, users, vectors, n_resamples=n_resamples, seed=seed, metrics=metrics, reference=reference)
+    bootstrap = paired_user_bootstrap(y, users, vectors, n_resamples=n_resamples, seed=seed, metrics=metrics, reference=reference, workers=workers)
     delong = {m: delong_roc_test(y, vectors[reference], vectors[m]) for m in methods if m != reference}
     p_gap = {f"{m}|{metric}": bootstrap[m][metric]["p_gap"] for m in methods if m != reference for metric in metrics if "p_gap" in bootstrap[m][metric]}
     return {

@@ -195,7 +195,9 @@ class TailRiskFusion:
 
     # ------------------------------------------------------------------ fitting
     def fit(self, trust: np.ndarray, confidence: np.ndarray, benign: np.ndarray, labels: np.ndarray) -> TailRiskFusion:
-        """Fit on the validation split. `benign` builds the tails, `labels` only choose the law."""
+        """Fit on the validation split. `benign` builds the tails; `labels` are only used when
+        selecting among candidate laws (when `fixed_mode="tail_pool"`, fitting is 100% unsupervised
+        and `labels` are never consulted for the deployed law)."""
         trust = np.asarray(trust, dtype=np.float64)
         confidence = np.asarray(confidence, dtype=np.float64)
         benign = np.asarray(benign, dtype=bool)

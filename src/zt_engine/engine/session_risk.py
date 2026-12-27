@@ -4,8 +4,9 @@ Operates in **log-hazard space** `h_t = -log(max(trust_t, TRUST_FLOOR))` rather 
 linear risk `[0, 1]`, so accumulated risk *never* saturates at `1.0` and preserves full ranking
 resolution inside the strict industrial `FPR <= 0.1% - 1%` tail.
 
-Only excess log-hazard above the validation-calibrated mild baseline (`h_mild`, 95th percentile
-of benign validation log-hazard) is carried forward within each `(subject_id, host_id)` session
+Only excess log-hazard above the validation-calibrated mild baseline (`h_mild`, configured via
+`mild_fpr`, 99.7th percentile at `mild_fpr = 0.003` of benign validation log-hazard) is carried
+forward within each `(subject_id, host_id)` session
 and decays exponentially with half-life `half_life_sec`. Isolated routine events stay untouched
 (`prev_decayed == 0`), while chained suspicious actions in the same session (such as an off-hours
 USB mount followed by repeated file reads, or repeated peripheral bursts) inherit decayed prior
