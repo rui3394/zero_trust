@@ -304,12 +304,25 @@ def _baseline_rows(seed_dir: Path) -> tuple[dict[str, dict[str, Any]], dict[str,
         sys.path.insert(0, str(ROOT / "src"))
     from zt_engine.eval.baselines import ALL_BASELINES  # noqa: E402  (the file also carries T01's own rows for its table)
 
-    # Only the external baselines: `t01_full` / `m3_causal_clean` are T01 itself and belong to the table above.
-    baselines = {name: entry for name, entry in json.loads(path.read_text(encoding="utf-8")).get("baselines", {}).items() if name in ALL_BASELINES}
-    # T01 nests its test slice one level deeper (`test.malicious_event.roc_auc`) than a baseline entry does.
+    # Include external pure-ML baselines and their counterfactual `*_plus_gates` rows (exclude T01 itself).
+    raw_baselines = json.loads(path.read_text(encoding="utf-8")).get("baselines", {})
+    baselines = {
+        name: entry
+        for name, entry in raw_baselines.items()
+        if name in ALL_BASELINES or (name.endswith("_plus_gates") and name.removesuffix("_plus_gates") in ALL_BASELINES)
+    }
+    # T01 nests its test slice one level deeper (`test.malicious_event.roc_auc`) than a baseline entry does,
+    # and baselines store unseen cold-start FPR under `test_unseen_users_cold_start.blocked_at_operating_point.fpr`.
     metrics = {name: (where[:1] + where[2:] if where[1] == "malicious_event" else where) for name, where in HEADLINE}
+
+    def _extract(entry: dict[str, Any], metric: str, where: tuple[Any, ...]) -> Any:
+        val = _get(entry, where)
+        if val is None and metric == "unseen_benign_block_rate":
+            val = _get(entry, ("test_unseen_users_cold_start", "blocked_at_operating_point", "fpr"))
+        return val
+
     return (
-        {name: {metric: _get(entry, where) for metric, where in metrics.items()} for name, entry in baselines.items()},
+        {name: {metric: _extract(entry, metric, where) for metric, where in metrics.items()} for name, entry in baselines.items()},
         {name: {key: (value or {}).get("event_recall") for key, value in (entry.get("per_scenario") or {}).items()} for name, entry in baselines.items()},
     )
 

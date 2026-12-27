@@ -1,0 +1,20 @@
+# RCAD Paper Hyper-Parameter Sensitivity Grid (One-Factor-at-a-Time around sealed `paper_rcad_r52.yaml`)
+#
+#   python scripts/run_sensitivity_cert.py plan    --config configs/paper_rcad_r52.yaml --grid configs/sensitivity_grid_rcad.yaml --root outputs/paper_rcad_sens_r52
+#   python scripts/run_sensitivity_cert.py run     --root outputs/paper_rcad_sens_r52 --skip-ablation-b
+#   python scripts/run_sensitivity_cert.py collect --root outputs/paper_rcad_sens_r52 --reference outputs/paper_rcad_r52
+#
+# eval_time: re-calibrated from saved `checkpoints/paper_rcad_r52/trust_pipeline.pt` without refitting.
+# fit_time:  isolated full A100 refit per point (skipping Ablation B for speed).
+
+eval_time:
+  fusion.tail_pool_tau0: [0.05, 0.20, 0.30]          # tail pivot (default 0.10)
+  fusion.tail_pool_q: [1.0, 1.5, 4.0]                # L_q tail norm exponent (default 2.0)
+  fusion.tail_pool_eta_min: [0.25, 0.75, 1.0]        # soft corroboration floor (default 0.50)
+  session_risk.half_life_sec: [300.0, 1800.0, 3600.0] # U2 hazard half-life (default 900.0 s)
+  session_risk.carry_weight: [0.10, 0.40]            # U2 carry weight (default 0.20)
+  session_risk.mild_fpr: [0.001, 0.01]               # benign val tail baseline (default 0.003)
+
+fit_time:
+  models.m3_behavior.bayesian_shrinkage.kappa: [50.0, 100.0, 500.0, 1000.0] # shrinkage prior strength (default 250.0)
+  models.m3_behavior.bayesian_shrinkage.alpha_dev: [0.25, 0.75]             # Z-space personal deviation blend (default 0.50)
